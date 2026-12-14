@@ -2,6 +2,8 @@ import type { Asset, DocMeta, Obj, OutlineItem, PageRef, Source } from "./model"
 import { uid } from "./model";
 import { loadPdf } from "./engine";
 import type { Fit, Layout, ViewPos } from "./viewer";
+import { closeSources } from "./pdfium";
+
 
 interface Snapshot {
   pages: PageRef[];
@@ -241,6 +243,7 @@ export class DocSession {
   }
 
   destroy(): void {
+    void closeSources(this.sources.keys());
     for (const s of this.sources.values()) s.pdf.loadingTask.destroy().catch(() => {});
     for (const a of this.assets.values()) URL.revokeObjectURL(a.url);
     this.listeners.clear();

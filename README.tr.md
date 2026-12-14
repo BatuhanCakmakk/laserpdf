@@ -10,8 +10,8 @@ Windows için hafif ve hızlı bir **PDF görüntüleyici ve düzenleyici**. PDF
 
 ![LaserPDF](docs/tr/banner.png)
 
-- **Küçük:** [Tauri](https://tauri.app) ile yapıldı. Electron uygulamaları gibi tarayıcıyı içinde taşımaz, Windows'un kendi web motorunu (WebView2) kullanır. Store paketi yaklaşık 38 MB; bunun çoğu Çince, Japonca ve Korece yazı tipleri ile metin tanıma modelleri.
-- **Render:** [pdf.js](https://mozilla.github.io/pdf.js/) (Firefox'un PDF motoru). **Düzenleme ve kaydetme:** [pdf-lib](https://pdf-lib.js.org/).
+- **Küçük:** [Tauri](https://tauri.app) ile yapıldı. Electron uygulamaları gibi tarayıcıyı içinde taşımaz, Windows'un kendi web motorunu (WebView2) kullanır. Store paketi yaklaşık 40 MB; bunun çoğu Çince, Japonca ve Korece yazı tipleri ile metin tanıma modelleri.
+- **Render:** Sayfaları [PDFium](https://pdfium.googlesource.com/pdfium/) (Chrome ve Edge'in PDF motoru) çizer; metin seçme, bağlantılar ve form alanları [pdf.js](https://mozilla.github.io/pdf.js/) (Firefox'un PDF motoru) ile çalışır. **Düzenleme ve kaydetme:** [pdf-lib](https://pdf-lib.js.org/).
 - **13 dil:** Türkçe, İngilizce, Almanca, İspanyolca, Fransızca, İtalyanca, Lehçe, Portekizce (Brezilya), Rusça, Endonezce, Japonca, Korece ve Çince (Basitleştirilmiş). İlk açılışta sistem dili seçilir. Açık ve koyu tema.
 - **Yapay zekâ asistanlarıyla çalışır:** Yerleşik [MCP sunucusu](#yapay-zekâ-asistanlarıyla-kullanım-mcp) sayesinde Claude Desktop ve diğer MCP istemcileri PDF'lerinizi bilgisayarınızda işleyebilir.
 
@@ -25,7 +25,7 @@ Windows için hafif ve hızlı bir **PDF görüntüleyici ve düzenleyici**. PDF
 
 ### Görüntüleme
 - Hızlı, ihtiyaç anında render (yüzlerce sayfalık belgeler anında açılır)
-- Yakınlaştırma (Ctrl + tekerlek, otomatik, genişliğe veya sayfaya sığdır), sayfa gezintisi, küçük resimler ve yer imleri paneli
+- Yakınlaştırma (Ctrl + tekerlek, dokunmatik ekranda iki parmak, otomatik, genişliğe veya sayfaya sığdır ya da %10 ile %800 arasında istediğiniz değeri yazın), sayfa gezintisi, küçük resimler ve yer imleri paneli
 - Tek sayfa, iki sayfa yan yana ya da kapak tek başına olmak üzere iki sayfa
 - Bir bağlantı, yer imi ya da sayfa numarasıyla atladıktan sonra geri ve ileri (Alt+← / Alt+→ ya da farenin yan tuşları)
 - Dosyalar kaldığınız sayfada ve yakınlaştırmada açılır
@@ -34,7 +34,9 @@ Windows için hafif ve hızlı bir **PDF görüntüleyici ve düzenleyici**. PDF
 - Birden çok belge için sekmeler, son açılan dosyalar, sunum modu (F5)
 - Okuma modu (Ctrl+H): yalnızca sayfalar ve küçük bir çubuk, rahat okunan sayfa genişliği, normal, sepya veya gece sayfa tonu, tam ekran
 - Uygulama açıkken başka bir PDF açıldığında yeni sekmede açılır
+- Her yakınlaştırmada net yazı: sayfaları arka planda PDFium çizer, büyük ve karmaşık sayfalar pencereyi bekletmez
 - Sekmelere ayrılmış araçlar (Giriş, Açıklama, Düzenleme, Sayfalar, Araçlar, Görünüm), her işlemi adıyla bulan **komut arama** (Ctrl+K) ve Ayarlar penceresi (varsayılan yakınlaştırma ve sayfa düzeni, dil, tema, varsayılan PDF uygulaması)
+- İlk açılışta kısa bir tanıtım; klavye kısayolları penceresi tüm kısayolları gruplar hâlinde listeler
 
 ### Düzenleme
 - **Mevcut metni düzenleme:** Metne tıklayın, yazın. Eski metin sayfadan silinir, yeni metin aynı yere yazılır; renkli ya da desenli arka plan bozulmaz. Boyut, renk ve kalın/italik korunur; yazı tipi en yakın eşdeğerle değiştirilir (Arial/Helvetica, Times, Courier ve Calibri için harf genişlikleri birebir aynıdır).
@@ -48,8 +50,8 @@ Windows için hafif ve hızlı bir **PDF görüntüleyici ve düzenleyici**. PDF
 - **Bağlantılar:** Bir web adresini açan ya da belgedeki bir sayfaya giden alan çizin
 - **Yapışkan notlar:** PDF'e gerçek not açıklaması olarak kaydedilir
 - **Form doldurma:** metin alanları, onay kutuları, açılır listeler
-- Her nesne taşınabilir, boyutlandırılabilir, döndürülebilir, çoğaltılabilir, kopyalanıp yapıştırılabilir
-- Tüm açıklamaları sayfa sayfa listeleyen **Açıklamalar** paneli
+- Her nesne taşınabilir, boyutlandırılabilir, döndürülebilir, çoğaltılabilir, kopyalanıp yapıştırılabilir. **Hizalama çizgileri** nesneyi sayfanın ortasına ve diğer nesnelerin kenar ve ortalarına hizalar (serbest yerleştirmek için Alt'a basılı tutun)
+- Tüm açıklamaları sayfa sayfa listeleyen **Açıklamalar** paneli; dosyada önceden olan notlar ve vurgular da yazarıyla listelenir. Tıklayınca sayfada gösterir, kendi eklediklerinizi sağ tıklayıp silebilirsiniz
 - Geri al / yinele (150 adım); tüm değişiklikler geri alınınca kaydedilecek bir şey kalmaz
 - **Kurtarma:** Kaydedilmemiş çalışma 30 saniyede bir saklanır; LaserPDF beklenmedik şekilde kapanırsa bir sonraki açılışta geri getirilebilir
 
@@ -59,7 +61,7 @@ Windows için hafif ve hızlı bir **PDF görüntüleyici ve düzenleyici**. PDF
 - Başka PDF'lerden veya görsellerden sayfa ekleme; dosyaları kenar çubuğuna sürükleyip bırakma
 - Seçili sayfaları ayrı PDF olarak ayıklama, belgeyi N sayfalık dosyalara bölme
 - **Kırpma:** Sayfaları seçilen alana kırpma (bu sayfa, tüm sayfalar ya da seçili sayfalar); dışarıda kalan içerik silinmez, gizlenir
-- **Yer imleri:** ekleme, yeniden adlandırma, sıralama, iç içe yerleştirme ve silme
+- **Yer imleri:** ekleme, yeniden adlandırma, silme; sürükleyerek sıralama ve iç içe yerleştirme
 - Sayfayı düzleştirme (görüntüye çevirerek **kalıcı karartma**)
 
 ### Araçlar
@@ -162,7 +164,7 @@ LaserPDF çevrimdışı çalışır. Hesap, reklam ve analitik yoktur, ağ iste�
 | Alt+← / Alt+→ | Geri / İleri |
 | Ctrl+Z / Ctrl+Y | Geri al / Yinele |
 | Ctrl + / Ctrl − / Ctrl+0 | Yakınlaştır / Uzaklaştır / %100 |
-| Ctrl+Tab, Ctrl+W | Sekmeler arası geçiş, sekmeyi kapat |
+| Ctrl+Tab / Ctrl+Shift+Tab, Ctrl+W | Sonraki / önceki sekme, sekmeyi kapat |
 | Ctrl+H / Esc | Okuma moduna gir / çık |
 | F5 / Esc | Sunum moduna gir / çık |
 | Boşluk (basılı tut) | Geçici el aracı |
@@ -171,8 +173,9 @@ LaserPDF çevrimdışı çalışır. Hesap, reklam ve analitik yoktur, ağ iste�
 | P I | Kalem, Fosforlu kalem |
 | R O L A | Dikdörtgen, Elips, Çizgi, Ok |
 | W N | Karartma, Not |
-| Delete, Ctrl+D, Ctrl+C / Ctrl+V | Nesneyi sil, çoğalt, kopyala/yapıştır |
+| Delete, Ctrl+D, Ctrl+X / Ctrl+C / Ctrl+V | Nesneyi sil, çoğalt, kes/kopyala/yapıştır |
 | Ok tuşları (Shift ile ×10) | Seçili nesneyi kaydır |
+| Alt (sürüklerken) | Hizalama çizgileri olmadan taşı veya boyutlandır |
 
 Proje yapısı, sınırlamalar ve lisanslar için [İngilizce README](README.md#project-structure)'ye bakın.
 

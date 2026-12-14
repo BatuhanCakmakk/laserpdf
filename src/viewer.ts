@@ -3,6 +3,7 @@ import { pdfjs } from "./engine";
 import type { DocSession } from "./doc";
 import type { PageRef } from "./model";
 import { displayRect, displaySize, pageRotation } from "./model";
+import { renderPage as pdfiumRender, tempSource, closeSources, type RenderSource } from "./pdfium";
 
 const PAGE_GAP = 16;
 const MAX_CANVAS_PIXELS = 16_000_000;
@@ -37,6 +38,8 @@ export class PageView {
   pdfPage: PDFPageProxy | null = null;
   /** The page with edited text removed, drawn instead of the source page. */
   erased: PDFPageProxy | null = null;
+  /** The same page for the PDFium renderer, open in its worker until replaced or dropped. */
+  erasedSrc: RenderSource | null = null;
   visible = false;
   /** Links and form fields; built once, scales via CSS variables. */
   annotationsDone = false;
@@ -116,6 +119,13 @@ export class PageView {
     this.textTask = null;
   }
 
+  /** Called when the view goes away for good. */
+  dispose(): void {
+    this.release();
+    if (this.erasedSrc) void closeSources([this.erasedSrc.id]);
+    this.erasedSrc = null;
+  }
+
   /** Frees the canvas of pages far off-screen. */
   release(): void {
     this.cancel();
@@ -137,6 +147,8 @@ export interface ViewerHooks {
   onCurrentPage(index: number): void;
   onScale(scale: number): void;
   wantsTextLayer(): boolean;
+  /** A two-finger pinch began: a drawing or drag started by the first finger is abandoned. */
+  onPinchStart(): void;
 }
 
 export class Viewer {
@@ -191,15 +203,60 @@ export class Viewer {
       },
       { passive: false },
     );
+    this.setupPinch();
     this.resizeObs = new ResizeObserver(() => {
       if (this.fit) this.applyFit();
     });
     this.resizeObs.observe(this.el);
   }
 
+  /**
+   * Two-finger pinch on a touch screen zooms around the point between the fingers. One finger still
+   * scrolls (touch-action in CSS keeps the browser from zooming the whole window instead).
+   * Touchpad pinch arrives as Ctrl+wheel and is handled above.
+   */
+  private setupPinch(): void {
+    let pinch: { d0: number; s0: number } | null = null;
+    let frame = 0;
+    const span = (t: TouchList) => {
+      const a = t[0];
+      const b = t[1];
+      return { d: Math.hypot(b.clientX - a.clientX, b.clientY - a.clientY), x: (a.clientX + b.clientX) / 2, y: (a.clientY + b.clientY) / 2 };
+    };
+    this.el.addEventListener(
+      "touchstart",
+      (e) => {
+        if (e.touches.length !== 2) return;
+        const { d } = span(e.touches);
+        if (d < 10) return;
+        pinch = { d0: d, s0: this.scale };
+        this.hooks.onPinchStart();
+        e.preventDefault();
+      },
+      { passive: false, capture: true },
+    );
+    this.el.addEventListener(
+      "touchmove",
+      (e) => {
+        if (!pinch || e.touches.length < 2) return;
+        e.preventDefault();
+        const { d, x, y } = span(e.touches);
+        const target = (pinch.s0 * d) / pinch.d0;
+        cancelAnimationFrame(frame);
+        frame = requestAnimationFrame(() => this.zoomTo(target, { x, y }));
+      },
+      { passive: false, capture: true },
+    );
+    const end = (e: TouchEvent) => {
+      if (e.touches.length < 2) pinch = null;
+    };
+    this.el.addEventListener("touchend", end, { capture: true });
+    this.el.addEventListener("touchcancel", end, { capture: true });
+  }
+
   setDoc(doc: DocSession | null): void {
     for (const pv of this.views.values()) {
-      pv.release();
+      pv.dispose();
       this.io.unobserve(pv.el);
     }
     this.views.clear();
@@ -271,7 +328,7 @@ export class Viewer {
     const keep = new Set(doc.pages.map((p) => p.id));
     for (const [id, pv] of this.views) {
       if (!keep.has(id)) {
-        pv.release();
+        pv.dispose();
         this.io.unobserve(pv.el);
         pv.el.remove();
         this.views.delete(id);
@@ -458,6 +515,19 @@ export class Viewer {
   }
 
   /** Scrolls so the given page-space rectangle is visible. */
+  /** Briefly outlines an area of a page, to show what a list entry points at. */
+  flashRect(pageId: string, x: number, y: number, w: number, h: number): void {
+    const pv = this.views.get(pageId);
+    if (!pv) return;
+    const s = this.scale;
+    const r = displayRect(pv.ref, x, y, w, h);
+    const el = document.createElement("div");
+    el.className = "annot-flash";
+    Object.assign(el.style, { left: `${r.x * s - 3}px`, top: `${r.y * s - 3}px`, width: `${r.w * s + 6}px`, height: `${r.h * s + 6}px` });
+    pv.el.append(el);
+    setTimeout(() => el.remove(), 1700);
+  }
+
   scrollToRect(pageId: string, x: number, y: number, w: number, h: number): void {
     const pv = this.views.get(pageId);
     if (!pv) return;
@@ -474,9 +544,11 @@ export class Viewer {
   }
 
   /** Draws `page` (the page with edited text removed) instead of the source page, or the source page again for null. */
-  setErased(pv: PageView, page: PDFPageProxy | null): void {
+  setErased(pv: PageView, page: PDFPageProxy | null, bytes?: Uint8Array): void {
     if (pv.erased === page) return;
     pv.erased = page;
+    if (pv.erasedSrc) void closeSources([pv.erasedSrc.id]);
+    pv.erasedSrc = page && bytes ? tempSource(bytes, "edited page") : null;
     pv.renderedScale = 0;
     // The selectable text comes from the same page, so removed text can no longer be copied.
     pv.textTask?.cancel();
@@ -562,20 +634,33 @@ export class Viewer {
       // which leaves coloured specks along the letters at small sizes. The white background still
       // makes every pixel opaque, but the browser then uses greyscale smoothing like other viewers.
       const ctx = canvas.getContext("2d")!;
-      const sx = canvas.width / viewport.width;
-      const sy = canvas.height / viewport.height;
-      const task = (pv.erased ?? page).render({
-        canvas,
-        canvasContext: ctx,
-        viewport,
-        transform: sx !== 1 || sy !== 1 ? [sx, 0, 0, sy, 0, 0] : undefined,
-        background: "#ffffff",
-        // Form fields are drawn as live HTML widgets instead.
-        annotationMode: pdfjs.AnnotationMode.ENABLE_FORMS,
-      });
-      pv.task = task;
-      await task.promise;
-      pv.task = null;
+      // PDFium first (see pdfium-worker.ts); pdf.js when it is off or cannot draw this page. A page
+      // with edited text removed is a one-page copy of its own.
+      const rs: RenderSource | null = pv.erased ? pv.erasedSrc : src;
+      const img = rs ? await pdfiumRender(rs, pv.erased ? 0 : pv.ref.index, canvas.width, canvas.height, rot).catch(() => null) : null;
+      if (!this.views.has(pv.ref.id)) return;
+      // Zoomed or rotated again while the worker was drawing: this bitmap is stale, a new render is queued.
+      if (img && (this.scale !== scale || pageRotation(pv.ref) !== rot)) return;
+      if (img) {
+        ctx.putImageData(img, 0, 0);
+        canvas.dataset.engine = "pdfium";
+      } else {
+        const sx = canvas.width / viewport.width;
+        const sy = canvas.height / viewport.height;
+        const task = (pv.erased ?? page).render({
+          canvas,
+          canvasContext: ctx,
+          viewport,
+          transform: sx !== 1 || sy !== 1 ? [sx, 0, 0, sy, 0, 0] : undefined,
+          background: "#ffffff",
+          // Form fields are drawn as live HTML widgets instead.
+          annotationMode: pdfjs.AnnotationMode.ENABLE_FORMS,
+        });
+        pv.task = task;
+        await task.promise;
+        pv.task = null;
+        canvas.dataset.engine = "pdfjs";
+      }
       if (!this.views.has(pv.ref.id)) return;
       // Swap in the finished canvas to avoid flicker while zooming.
       if (pv.canvas) pv.canvas.replaceWith(canvas);

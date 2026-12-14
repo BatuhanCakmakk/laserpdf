@@ -36,9 +36,11 @@ const MARK_TOOLS = new Set(["highlight", "underline", "strike"]);
 export class Interaction {
   private layers = new WeakMap<PageView, PageLayers>();
   /** Per page: which covers the erased page was made for, the covers it made unnecessary, and the page. */
-  private erase = new WeakMap<PageView, { key: string; clean: Set<string>; pdf: PDFDocumentProxy | null }>();
+  private erase = new WeakMap<PageView, { key: string; clean: Set<string>; pdf: PDFDocumentProxy | null; bytes?: Uint8Array }>();
   editingId: string | null = null;
   private clipboard: Obj | null = null;
+  /** Abandons the drawing or selection being dragged on the capture layer, if any. */
+  private abortGesture: (() => void) | null = null;
 
   constructor(private viewer: Viewer, private hooks: InteractionHooks) {
     editor.on(() => this.onEditorChange());
@@ -131,7 +133,7 @@ export class Interaction {
     const key = covers.length ? `${pv.ref.src}#${pv.ref.index}|` + covers.map((c) => `${c.id}:${c.x},${c.y},${c.w},${c.h}`).join("|") : "";
     const prev = this.erase.get(pv);
     if ((prev?.key ?? "") === key) return;
-    const state = { key, clean: prev?.clean ?? new Set<string>(), pdf: prev?.pdf ?? null };
+    const state = { key, clean: prev?.clean ?? new Set<string>(), pdf: prev?.pdf ?? null, bytes: prev?.bytes };
     this.erase.set(pv, state);
     const src = doc.sources.get(pv.ref.src);
     void (async () => {
@@ -143,7 +145,8 @@ export class Interaction {
       const old = state.pdf;
       state.clean = r?.clean ?? new Set();
       state.pdf = r?.pdf ?? null;
-      this.viewer.setErased(pv, state.pdf ? await state.pdf.getPage(1) : null);
+      state.bytes = r?.bytes;
+      this.viewer.setErased(pv, state.pdf ? await state.pdf.getPage(1) : null, state.bytes);
       this.renderPage(pv);
       // Let a render of the old page finish before freeing it.
       if (old) setTimeout(() => void old.loadingTask.destroy(), 5000);
@@ -213,6 +216,8 @@ export class Interaction {
 
   private onObjPointerDown(pv: PageView, e: PointerEvent): void {
     if (e.button !== 0) return;
+    // A second finger during a drag is a pinch, not another drag.
+    if (this.abortGesture && e.pointerType === "touch") return;
     const el = (e.target as HTMLElement).closest(".obj") as HTMLElement | null;
     const doc = this.doc;
     if (!el || !doc) return;
@@ -237,6 +242,8 @@ export class Interaction {
     const s = this.scale;
     const node = this.layers.get(pv)!.objs.querySelector<HTMLElement>(`[data-id="${o.id}"]`)!;
     el.setPointerCapture(e.pointerId);
+    const targets = this.snapTargets(pv, o.id);
+    const b0 = outerBox(o);
     const move = (ev: PointerEvent) => {
       const d = pv.vecToPage(ev.clientX - start.x, ev.clientY - start.y, s);
       if (!moved && Math.hypot(ev.clientX - start.x, ev.clientY - start.y) < 3) return;
@@ -244,22 +251,46 @@ export class Interaction {
         doc.checkpoint();
         moved = true;
       }
-      o.x = o0.x + d.x;
-      o.y = o0.y + d.y;
+      let dx = d.x;
+      let dy = d.y;
+      const gx: number[] = [];
+      const gy: number[] = [];
+      // Edges and centre snap to the page centre and to other objects; Alt places freely.
+      if (!ev.altKey) {
+        const tol = SNAP_PX / s;
+        const bx = b0.x + dx;
+        const by = b0.y + dy;
+        const mx = nearest([bx, bx + b0.w / 2, bx + b0.w], targets.xs, tol);
+        const my = nearest([by, by + b0.h / 2, by + b0.h], targets.ys, tol);
+        if (mx) (dx += mx.d), gx.push(mx.at);
+        if (my) (dy += my.d), gy.push(my.at);
+      }
+      o.x = o0.x + dx;
+      o.y = o0.y + dy;
       positionObj(node, o, s);
+      this.showGuides(pv, gx, gy);
     };
     const up = () => {
       el.removeEventListener("pointermove", move);
       el.removeEventListener("pointerup", up);
       el.removeEventListener("pointercancel", up);
+      this.abortGesture = null;
+      this.showGuides(pv, [], []);
       if (moved) doc.markDirty("objects");
     };
     el.addEventListener("pointermove", move);
     el.addEventListener("pointerup", up);
     el.addEventListener("pointercancel", up);
+    this.abortGesture = () => {
+      o.x = o0.x;
+      o.y = o0.y;
+      positionObj(node, o, s);
+      up();
+    };
   }
 
   private startResize(pv: PageView, id: string, hx: number, hy: number, e: PointerEvent): void {
+    if (this.abortGesture && e.pointerType === "touch") return;
     const doc = this.doc;
     const o = doc?.obj(id);
     if (!doc || !o) return;
@@ -276,6 +307,7 @@ export class Interaction {
     const c0 = { x: o0.x + o0.w / 2, y: o0.y + o0.h / 2 };
     const keepRatio = o.type === "image" || o.type === "text";
     const node = this.layers.get(pv)!.objs.querySelector<HTMLElement>(`[data-id="${o.id}"]`)!;
+    const targets = this.snapTargets(pv, o.id);
     const move = (ev: PointerEvent) => {
       const d = pv.vecToPage(ev.clientX - start.x, ev.clientY - start.y, s);
       // Into the object's local (unrotated) frame.
@@ -298,6 +330,26 @@ export class Interaction {
       o.h = h;
       o.x = cx - w / 2;
       o.y = cy - h / 2;
+      // The dragged edges snap like a move, for upright objects whose proportions are free.
+      const gx: number[] = [];
+      const gy: number[] = [];
+      const ratio = (keepRatio || ev.shiftKey) && hx && hy;
+      if (!ev.altKey && !ratio && o.rot % 360 === 0) {
+        const tol = SNAP_PX / s;
+        const mx = hx ? nearest([hx > 0 ? o.x + o.w : o.x], targets.xs, tol) : null;
+        const my = hy ? nearest([hy > 0 ? o.y + o.h : o.y], targets.ys, tol) : null;
+        if (mx && o.w + hx * mx.d >= 4) {
+          if (hx > 0) o.w += mx.d;
+          else (o.x += mx.d), (o.w -= mx.d);
+          gx.push(mx.at);
+        }
+        if (my && o.h + hy * my.d >= 1) {
+          if (hy > 0) o.h += my.d;
+          else (o.y += my.d), (o.h -= my.d);
+          gy.push(my.at);
+        }
+      }
+      this.showGuides(pv, gx, gy);
       if (o.type === "text" && o0.type === "text") {
         o.size = Math.max(2, o0.size * (w / o0.w));
         const c = node.querySelector<HTMLElement>(".obj-text");
@@ -315,13 +367,59 @@ export class Interaction {
     const up = () => {
       target.removeEventListener("pointermove", move);
       target.removeEventListener("pointerup", up);
+      this.abortGesture = null;
+      this.showGuides(pv, [], []);
       doc.markDirty("objects");
     };
     target.addEventListener("pointermove", move);
     target.addEventListener("pointerup", up);
+    // A pinch puts the object back as it was (markDirty in up() redraws it).
+    this.abortGesture = () => {
+      Object.assign(o, o0);
+      up();
+    };
+  }
+
+  /** Lines an object being moved or resized can snap to: the page centre and other objects' edges and centres. */
+  private snapTargets(pv: PageView, skip: string): { xs: number[]; ys: number[] } {
+    const xs = [pv.ref.w / 2];
+    const ys = [pv.ref.h / 2];
+    for (const other of this.doc?.objectsOn(pv.ref.id) ?? []) {
+      // Covers behind edited text are not visible, so they are not something to line up with.
+      if (other.id === skip || (other.type === "shape" && other.cover)) continue;
+      const b = outerBox(other);
+      xs.push(b.x, b.x + b.w / 2, b.x + b.w);
+      ys.push(b.y, b.y + b.h / 2, b.y + b.h);
+    }
+    return { xs, ys };
+  }
+
+  /** Shows the alignment lines in use (page coordinates), or removes them when both lists are empty. */
+  private showGuides(pv: PageView, xs: number[], ys: number[]): void {
+    const L = this.layers.get(pv);
+    if (!L) return;
+    L.objs.querySelector(":scope > .snap-guides")?.remove();
+    if (!xs.length && !ys.length) return;
+    const s = this.scale;
+    const box = document.createElement("div");
+    box.className = "snap-guides";
+    for (const x of xs) {
+      const g = document.createElement("div");
+      g.className = "snap-guide v";
+      Object.assign(g.style, { left: `${x * s}px`, top: "0", height: `${pv.ref.h * s}px` });
+      box.append(g);
+    }
+    for (const y of ys) {
+      const g = document.createElement("div");
+      g.className = "snap-guide h";
+      Object.assign(g.style, { top: `${y * s}px`, left: "0", width: `${pv.ref.w * s}px` });
+      box.append(g);
+    }
+    L.objs.append(box);
   }
 
   private startRotate(pv: PageView, id: string, e: PointerEvent): void {
+    if (this.abortGesture && e.pointerType === "touch") return;
     const doc = this.doc;
     const o = doc?.obj(id);
     if (!doc || !o) return;
@@ -344,13 +442,19 @@ export class Interaction {
       o.rot = ((Math.round(deg * 10) / 10) % 360 + 360) % 360;
       positionObj(node, o, s);
     };
+    const rot0 = o.rot;
     const up = () => {
       target.removeEventListener("pointermove", move);
       target.removeEventListener("pointerup", up);
+      this.abortGesture = null;
       doc.markDirty("objects");
     };
     target.addEventListener("pointermove", move);
     target.addEventListener("pointerup", up);
+    this.abortGesture = () => {
+      o.rot = rot0;
+      up();
+    };
   }
 
   // ------------------------------------------------------------ text editing
@@ -559,8 +663,16 @@ export class Interaction {
 
   // --------------------------------------------------------------- creation
 
+  /** Called when a pinch starts: the first finger's stroke or box is dropped, not created. */
+  cancelGesture(): void {
+    this.abortGesture?.();
+    this.abortGesture = null;
+  }
+
   private onCapturePointerDown(pv: PageView, e: PointerEvent): void {
     if (e.button !== 0) return;
+    // A second finger is a pinch (handled by the viewer), not a second stroke.
+    if (this.abortGesture && e.pointerType === "touch") return;
     const doc = this.doc;
     if (!doc) return;
     e.preventDefault();
@@ -611,6 +723,7 @@ export class Interaction {
       const up = () => {
         capture.removeEventListener("pointermove", move);
         capture.removeEventListener("pointerup", up);
+        this.abortGesture = null;
         previewBox.remove();
         const r = normRect(p0, p1);
         editor.setTool("select");
@@ -618,6 +731,11 @@ export class Interaction {
       };
       capture.addEventListener("pointermove", move);
       capture.addEventListener("pointerup", up);
+      this.abortGesture = () => {
+        capture.removeEventListener("pointermove", move);
+        capture.removeEventListener("pointerup", up);
+        previewBox.remove();
+      };
       return;
     }
 
@@ -648,12 +766,18 @@ export class Interaction {
       const up = () => {
         capture.removeEventListener("pointermove", move);
         capture.removeEventListener("pointerup", up);
+        this.abortGesture = null;
         previewBox.remove();
         if (pts.length === 2) pts.push(pts[0] + 0.01, pts[1] + 0.01);
         this.createInk(pv, pts, color, width, hl);
       };
       capture.addEventListener("pointermove", move);
       capture.addEventListener("pointerup", up);
+      this.abortGesture = () => {
+        capture.removeEventListener("pointermove", move);
+        capture.removeEventListener("pointerup", up);
+        previewBox.remove();
+      };
       return;
     }
 
@@ -693,6 +817,7 @@ export class Interaction {
       const up = async () => {
         capture.removeEventListener("pointermove", move);
         capture.removeEventListener("pointerup", up);
+        this.abortGesture = null;
         previewBox.remove();
         if (MARK_TOOLS.has(t)) {
           const it = await textPromise;
@@ -715,6 +840,11 @@ export class Interaction {
       };
       capture.addEventListener("pointermove", move);
       capture.addEventListener("pointerup", up);
+      this.abortGesture = () => {
+        capture.removeEventListener("pointermove", move);
+        capture.removeEventListener("pointerup", up);
+        previewBox.remove();
+      };
     }
   }
 
@@ -945,6 +1075,31 @@ export interface Rect {
   y: number;
   w: number;
   h: number;
+}
+
+/** How close, in screen pixels, an edge must come to a guide to snap to it. */
+const SNAP_PX = 6;
+
+/** Upright bounding box of an object, rotation included. */
+function outerBox(o: Obj): Rect {
+  if (!(o.rot % 360)) return { x: o.x, y: o.y, w: o.w, h: o.h };
+  const th = (o.rot * Math.PI) / 180;
+  const c = Math.abs(Math.cos(th));
+  const sn = Math.abs(Math.sin(th));
+  const w = o.w * c + o.h * sn;
+  const h = o.w * sn + o.h * c;
+  return { x: o.x + o.w / 2 - w / 2, y: o.y + o.h / 2 - h / 2, w, h };
+}
+
+/** The smallest shift (within `tol`) that puts one of `vals` on one of `targets`, and that target. */
+function nearest(vals: number[], targets: number[], tol: number): { d: number; at: number } | null {
+  let best: { d: number; at: number } | null = null;
+  for (const v of vals)
+    for (const t of targets) {
+      const d = t - v;
+      if (Math.abs(d) <= tol && (!best || Math.abs(d) < Math.abs(best.d))) best = { d, at: t };
+    }
+  return best;
 }
 
 function rotateVec(x: number, y: number, deg: number): { x: number; y: number } {

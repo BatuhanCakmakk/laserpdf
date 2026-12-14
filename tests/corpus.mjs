@@ -30,6 +30,7 @@ for (const file of files) {
   const row = { name, problems: [] };
   rows.push(row);
   const page = await browser.newPage({ viewport: { width: 1300, height: 900 } });
+  await page.addInitScript(() => localStorage.setItem("laserpdf.prefs", JSON.stringify({ tourDone: true })));
   const errors = [];
   page.on("pageerror", (e) => errors.push(e.message));
   const t0 = Date.now();

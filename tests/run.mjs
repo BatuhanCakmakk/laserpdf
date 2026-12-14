@@ -3,7 +3,7 @@
 // Set CHROMIUM_PATH to use a specific browser binary.
 import { createServer } from "vite";
 import { chromium } from "@playwright/test";
-import { PDFDocument, PDFName, PDFString, StandardFonts, degrees, rgb } from "pdf-lib";
+import { PDFDocument, PDFName, PDFString, PDFHexString, StandardFonts, degrees, rgb } from "pdf-lib";
 import { unzipSync, strFromU8 } from "fflate";
 import * as pdfjs from "pdfjs-dist/legacy/build/pdf.mjs";
 import fontkit from "@pdf-lib/fontkit";
@@ -24,6 +24,57 @@ function withExif(jpeg, orientation, marker) {
   const body = Buffer.concat([Buffer.from("Exif\0\0", "latin1"), tiff, Buffer.from(marker, "latin1")]);
   const seg = Buffer.concat([Buffer.from([0xff, 0xe1, (body.length + 2) >> 8, (body.length + 2) & 255]), body]);
   return Buffer.concat([jpeg.subarray(0, 2), seg, jpeg.subarray(2)]);
+}
+
+/** A PDF from raw objects (for fonts pdf-lib does not write: non-embedded, with an encoding). */
+function rawPdf(objects) {
+  let out = "%PDF-1.4\n";
+  const offsets = [];
+  objects.forEach((o, i) => {
+    offsets.push(Buffer.byteLength(out, "latin1"));
+    out += `${i + 1} 0 obj\n${o}\nendobj\n`;
+  });
+  const xref = Buffer.byteLength(out, "latin1");
+  out += `xref\n0 ${objects.length + 1}\n0000000000 65535 f \n` + offsets.map((n) => `${String(n).padStart(10, "0")} 00000 n \n`).join("");
+  out += `trailer\n<< /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF\n`;
+  return Buffer.from(out, "latin1");
+}
+
+/** Test pages for the PDFium renderer: body text, Turkish in a font that is not embedded, a form field, a note box and a rotated page. */
+async function renderPdfs() {
+  const text = await PDFDocument.create();
+  text.registerFontkit(fontkit);
+  const carlito = await text.embedFont(readFileSync("node_modules/@expo-google-fonts/carlito/400Regular/Carlito_400Regular.ttf"), { subset: true });
+  const p = text.addPage([595, 842]);
+  // Round letters on lines that start a fraction of a pixel apart: where pdf.js left dots on top of letters.
+  let y = 800;
+  for (const size of [9, 10, 10.5, 11, 12])
+    for (let k = 0; k < 8; k++) {
+      p.drawText("assessment of oceans, scenes and reasons", { x: 50, y: y + k / 12, size, font: carlito });
+      y -= size * 1.9;
+    }
+  // A form field whose value pdf-lib also draws into the page; the app shows it as an HTML input instead.
+  const form = text.getForm();
+  const field = form.createTextField("name");
+  field.setText("WWWWWWWWWW");
+  field.addToPage(text.addPage([595, 842]), { x: 100, y: 600, width: 300, height: 40 });
+  // A red square note without an appearance stream: the renderer has to draw it from /C.
+  const p3 = text.addPage([595, 842]);
+  const square = text.context.obj({ Type: "Annot", Subtype: "Square", Rect: [100, 500, 300, 700], C: [1, 0, 0], Border: [0, 0, 6], F: 4 });
+  p3.node.set(PDFName.of("Annots"), text.context.obj([text.context.register(square)]));
+  // A page turned by the file itself (/Rotate 90) with an arrow-like mark in one corner.
+  const p4 = text.addPage([400, 600]);
+  p4.drawRectangle({ x: 20, y: 500, width: 120, height: 80, color: rgb(0.1, 0.3, 0.8) });
+  p4.setRotation(degrees(90));
+  const turkish = rawPdf([
+    "<< /Type /Catalog /Pages 2 0 R >>",
+    "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+    "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 100] /Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >>",
+    "<< /Length 41 >>\nstream\nBT /F1 24 Tf 10 40 Td (\x80\x81\x82\x83\x84\x85) Tj ET\nendstream",
+    "<< /Type /Font /Subtype /TrueType /BaseFont /Arial /FirstChar 32 /LastChar 255 /Encoding << /Type /Encoding /BaseEncoding /WinAnsiEncoding /Differences [128 /scedilla /gbreve /dotlessi /Scedilla /Gbreve /Idotaccent] >> /FontDescriptor 6 0 R >>",
+    "<< /Type /FontDescriptor /FontName /Arial /Flags 32 /FontBBox [-665 -325 2000 1006] /ItalicAngle 0 /Ascent 905 /Descent -212 /CapHeight 716 /StemV 80 >>",
+  ]);
+  return { main: Buffer.from(await text.save()), turkish };
 }
 
 async function samplePdf(jpeg) {
@@ -114,6 +165,8 @@ const browser = await chromium.launch(process.env.CHROMIUM_PATH ? { executablePa
 const page = await browser.newPage({ viewport: { width: 1300, height: 1000 } });
 const errors = [];
 page.on("pageerror", (e) => errors.push(e.message));
+const requests = [];
+page.on("request", (r) => requests.push(r.url()));
 
 const exportBytes = () =>
   page.evaluate(async () => {
@@ -133,6 +186,31 @@ try {
   const sample = await samplePdf(jpeg);
   await page.goto(url);
   await page.waitForSelector(".welcome-action.primary");
+
+  console.log("First-run tour");
+  await page.waitForSelector(".modal-back.show .tour", { timeout: 5000 }).catch(() => {});
+  check((await page.locator(".modal-back.show .tour").count()) === 1, "the first start shows the feature tour");
+  check((await page.locator(".tour-dots span").count()) === 4, "the tour has four steps");
+  const tourTexts = [];
+  for (let i = 0; i < 4; i++) {
+    tourTexts.push(await page.locator(".tour-step").textContent());
+    if (i < 3) await page.locator(".modal-back.show .modal-foot .primary").click();
+  }
+  check(new Set(tourTexts).size === 4 && !tourTexts.some((x) => /\{|tour\d/.test(x)), "each step has its own filled-in text");
+  check(tourTexts[0].includes("(E)") && tourTexts[1].includes("(W)") && /MCP/.test(tourTexts[3]), "the steps cover editing text, redaction and the local MCP server");
+  check(!(await page.locator(".modal-back.show .modal-foot .btn:not(.primary)").isVisible()), "the last step has no Skip button");
+  await page.locator(".modal-back.show .modal-foot .primary").click();
+  await page.waitForSelector(".modal-back", { state: "detached", timeout: 3000 }).catch(() => {});
+  check((await page.locator(".modal-back").count()) === 0 && (await page.evaluate(() => JSON.parse(localStorage.getItem("laserpdf.prefs")).tourDone === true)), "finishing the tour closes it and remembers that");
+  await page.reload();
+  await page.waitForSelector(".welcome-action.primary");
+  await page.waitForTimeout(400);
+  check((await page.locator(".tour").count()) === 0, "the tour is not shown on the next start");
+  await page.evaluate(() => window.laserPdf.cmd("tour").run());
+  await page.waitForSelector(".modal-back.show .tour");
+  await page.keyboard.press("Escape");
+  await page.waitForSelector(".modal-back", { state: "detached", timeout: 3000 }).catch(() => {});
+  check((await page.locator(".tour").count()) === 0, "the tour can be opened again from the commands and closed with Escape");
 
   console.log("Open");
   const fc = page.waitForEvent("filechooser");
@@ -650,7 +728,80 @@ try {
   const pruned = await pdfjs.getDocument({ data: Uint8Array.from(await exportBytes()) }).promise;
   const prunedOutline = await pruned.getOutline();
   check(prunedOutline?.length === 1 && prunedOutline[0].items.length === 0 && !(await (await pruned.getPage(1)).getAnnotations()).some((a) => a.dest), "bookmarks and links to a deleted page are left out");
+
+  // Bookmarks are reordered and nested by dragging.
+  await page.evaluate(() => {
+    const doc = window.laserPdf.active;
+    const p = doc.pages[0].id;
+    doc.change("meta", () => (doc.outline = ["A", "B", "C"].map((t) => ({ id: `bm-${t}`, title: t, page: p, top: null, items: [] }))));
+  });
+  await page.waitForFunction(() => document.querySelectorAll(".outline-item").length === 3);
+  const tree = () => page.evaluate(() => JSON.stringify(window.laserPdf.active.outline.map((n) => [n.title, n.items.map((m) => m.title)])));
+  const dragBm = async (from, to, where, cancel = false) => {
+    const a = await page.locator(`.outline-item[data-id="bm-${from}"]`).boundingBox();
+    const b = await page.locator(`.outline-item[data-id="bm-${to}"]`).boundingBox();
+    const y = where === "before" ? b.y + 2 : where === "after" ? b.y + b.height - 2 : b.y + b.height / 2;
+    await page.mouse.move(a.x + 20, a.y + a.height / 2);
+    await page.mouse.down();
+    await page.mouse.move(a.x + 20, a.y + a.height / 2 + 10, { steps: 3 });
+    await page.mouse.move(b.x + 20, y, { steps: 6 });
+    if (cancel) await page.keyboard.press("Escape");
+    await page.mouse.up();
+    await page.waitForTimeout(100);
+  };
+  await dragBm("C", "A", "before");
+  check((await tree()) === JSON.stringify([["C", []], ["A", []], ["B", []]]), `dropping on the top edge of a bookmark moves it above (${await tree()})`);
+  await dragBm("B", "C", "inside");
+  check((await tree()) === JSON.stringify([["C", ["B"]], ["A", []]]), `dropping on the middle of a bookmark puts it inside (${await tree()})`);
+  await dragBm("A", "C", "inside", true);
+  check((await tree()) === JSON.stringify([["C", ["B"]], ["A", []]]), "Escape cancels a bookmark drag");
+  await page.keyboard.press("Control+z");
+  check((await tree()) === JSON.stringify([["C", []], ["A", []], ["B", []]]), `a bookmark move can be undone (${await tree()})`);
   await page.locator(".side-tab").nth(0).click();
+
+  console.log("Notes panel");
+  {
+    // A file with annotations made in another app: a highlight and a sticky note, each with an author.
+    const ad = await PDFDocument.create();
+    const ap = ad.addPage([595, 842]);
+    ad.addPage([595, 842]);
+    const annot = (d) => ad.context.register(ad.context.obj(d));
+    ap.node.set(PDFName.of("Annots"), ad.context.obj([
+      annot({ Type: "Annot", Subtype: "Highlight", Rect: [100, 700, 300, 720], QuadPoints: [100, 720, 300, 720, 100, 700, 300, 700], C: [1, 0.9, 0], Contents: PDFHexString.fromText("Önemli kısım"), T: PDFHexString.fromText("Ayşe") }),
+      annot({ Type: "Annot", Subtype: "Text", Rect: [400, 80, 420, 100], Contents: PDFHexString.fromText("Sayfa sonu notu"), T: PDFHexString.fromText("Mehmet") }),
+      annot({ Type: "Annot", Subtype: "Link", Rect: [100, 600, 200, 620], A: { S: "URI", URI: PDFString.of("https://example.org") } }),
+    ]));
+    const annotBytes = await ad.save();
+    await page.evaluate(async (b) => { await window.laserPdf.openFiles([{ name: "annotated.pdf", bytes: new Uint8Array(b) }]); }, Array.from(annotBytes));
+    await page.waitForTimeout(300);
+    await page.locator(".side-tab").nth(2).click();
+    await page.waitForSelector(".annot-item.from-file", { timeout: 5000 }).catch(() => {});
+    const fileItems = await page.locator(".annot-item.from-file").evaluateAll((els) => els.map((e) => e.textContent));
+    check(fileItems.length === 2, `annotations already in the file are listed, without links (${fileItems.length})`);
+    check(fileItems.some((t) => t.includes("Önemli kısım") && t.includes("Ayşe")) && fileItems.some((t) => t.includes("Sayfa sonu notu") && t.includes("Mehmet")), `they show their text and author (${JSON.stringify(fileItems)})`);
+    await page.evaluate(() => window.laserPdf.viewer.scrollToPage(1));
+    await page.waitForTimeout(200);
+    await page.locator(".annot-item.from-file", { hasText: "Önemli" }).click();
+    await page.waitForTimeout(150);
+    const flash = await page.evaluate(() => {
+      const f = document.querySelector(".annot-flash");
+      const v = window.laserPdf.viewer;
+      return { shown: !!f, page: v.currentIndex, inPage: !!f?.closest('.page[data-page="' + window.laserPdf.active.pages[0].id + '"]') };
+    });
+    check(flash.shown && flash.inPage && flash.page === 0, `clicking one goes to it and outlines it on its page (${JSON.stringify(flash)})`);
+    // The app's own annotations can be deleted from the list.
+    await page.evaluate(() => {
+      const doc = window.laserPdf.active;
+      doc.change("objects", () => doc.objects.push({ id: "o-panel-note", page: doc.pages[1].id, type: "note", text: "Kendi notum", color: "#ffd60a", x: 50, y: 50, w: 24, h: 24, rot: 0, opacity: 1 }));
+    });
+    await page.locator(".annot-item:not(.from-file)", { hasText: "Kendi notum" }).click({ button: "right" });
+    await page.locator(".menu .menu-item.danger").click();
+    check(!(await page.evaluate(() => window.laserPdf.active.objects.some((o) => o.id === "o-panel-note"))), "an own annotation can be deleted from the list's menu");
+    check((await page.locator(".annot-item.from-file").count()) === 2, "the file's annotations stay listed after a change");
+    await page.locator(".side-tab").nth(0).click();
+    // Closed without the unsaved-changes question: the note was added and deleted by the test.
+    await page.evaluate(() => { window.laserPdf.active.markSaved(); return window.laserPdf.closeDoc(window.laserPdf.active); });
+  }
 
   console.log("Stamps");
   await page.click('.rb-tab[data-tab="home"]');
@@ -714,6 +865,182 @@ try {
   t3 = await tops();
   check(t3[1] > t3[0] && t3[2] > t3[1], "single pages are below each other again");
 
+  console.log("Zoom field");
+  const zoomScale = () => page.evaluate(() => window.laserPdf.viewer.scale);
+  const typeZoom = async (text) => {
+    await page.fill(".statusbar .zoom-input", text);
+    await page.press(".statusbar .zoom-input", "Enter");
+    await page.waitForTimeout(100);
+  };
+  await page.evaluate(() => window.laserPdf.viewer.setFit("width"));
+  await typeZoom("137");
+  check(Math.abs((await zoomScale()) - 1.37) < 1e-6, "typing 137 in the zoom field zooms to 137%");
+  check((await page.evaluate(() => window.laserPdf.viewer.fit)) === null, "a typed zoom turns off fit to width");
+  check((await page.inputValue(".statusbar .zoom-input")) === "137%", "the zoom field shows 137% after Enter");
+  await typeZoom("62,5%");
+  check(Math.abs((await zoomScale()) - 0.625) < 1e-6, "the zoom field accepts a decimal comma and a % sign");
+  await typeZoom("9999");
+  check(Math.abs((await zoomScale()) - 8) < 1e-6 && (await page.inputValue(".statusbar .zoom-input")) === "800%", "a zoom above the range stops at 800%");
+  await typeZoom("3");
+  check(Math.abs((await zoomScale()) - 0.1) < 1e-6, "a zoom below the range stops at 10%");
+  await typeZoom("abc");
+  check(Math.abs((await zoomScale()) - 0.1) < 1e-6 && (await page.inputValue(".statusbar .zoom-input")) === "10%", "text that is not a number leaves the zoom as it was");
+  await page.fill(".statusbar .zoom-input", "250");
+  await page.press(".statusbar .zoom-input", "Escape");
+  check(Math.abs((await zoomScale()) - 0.1) < 1e-6 && (await page.inputValue(".statusbar .zoom-input")) === "10%", "Escape puts the current zoom back without applying");
+  await page.click(".statusbar .zoom-input");
+  await page.keyboard.press("ArrowUp");
+  check(Math.abs((await zoomScale()) - 0.15) < 1e-6, "the up arrow in the zoom field steps to the next zoom");
+  await page.keyboard.press("Escape");
+  await page.click(".statusbar .zoom-menu-btn");
+  await page.locator(".menu .menu-item", { hasText: "150%" }).click();
+  check(Math.abs((await zoomScale()) - 1.5) < 1e-6, "the arrow next to the zoom field still offers the presets");
+  await page.evaluate(() => window.laserPdf.viewer.zoomTo(1));
+
+  console.log("Alignment guides");
+  {
+    await page.evaluate(() => {
+      const v = window.laserPdf.viewer;
+      v.zoomTo(1);
+      v.scrollToPage(0);
+      window.laserPdf.setTool("select");
+      const doc = window.laserPdf.active;
+      const p = doc.pages[0].id;
+      const box = (id, x, y, w, h) => ({ id, page: p, type: "shape", shape: "rect", x, y, w, h, rot: 0, opacity: 1, stroke: "#2563eb", fill: null, width: 2 });
+      doc.change("objects", () => doc.objects.push(box("snap-a", 100, 100, 100, 50), box("snap-b", 300, 300, 80, 40)));
+    });
+    await page.waitForTimeout(200);
+    const objB = () => page.evaluate(() => { const o = window.laserPdf.active.obj("snap-b"); return { x: o.x, y: o.y, w: o.w }; });
+    const dragBy = async (sel, dx, alt = false) => {
+      const b = await page.locator(sel).boundingBox();
+      const x = b.x + b.width / 2;
+      const y = b.y + b.height / 2;
+      await page.mouse.move(x, y);
+      await page.mouse.down();
+      if (alt) await page.keyboard.down("Alt");
+      await page.mouse.move(x + dx / 2, y, { steps: 3 });
+      await page.mouse.move(x + dx, y, { steps: 3 });
+      const guides = await page.locator(".snap-guide").count();
+      await page.mouse.up();
+      if (alt) await page.keyboard.up("Alt");
+      await page.waitForTimeout(80);
+      return guides;
+    };
+    // Moving B so its left edge comes 3 px from A's left edge.
+    let g = await dragBy('.viewer .obj[data-id="snap-b"]', -197);
+    let b = await objB();
+    check(Math.abs(b.x - 100) < 1e-6 && g > 0, `a moved object snaps to another object's edge and shows a guide (x=${b.x.toFixed(2)}, ${g} guides)`);
+    check(Math.abs(b.y - 300) < 1e-6, "the other axis stays where it was dragged");
+    check((await page.locator(".snap-guide").count()) === 0, "the guide goes away when the drag ends");
+    await page.keyboard.press("Control+z");
+    g = await dragBy('.viewer .obj[data-id="snap-b"]', -197, true);
+    b = await objB();
+    check(Math.abs(b.x - 103) < 0.6 && g === 0, `holding Alt places it freely (x=${b.x.toFixed(2)})`);
+    await page.keyboard.press("Control+z");
+    // Resizing: B's right edge (380) dragged to 398 snaps to... nothing; dragged near A's right after moving under it.
+    await page.evaluate(() => { const doc = window.laserPdf.active; doc.change("objects", () => Object.assign(doc.obj("snap-b"), { x: 100, y: 300, w: 80 })); window.laserPdf.select?.("snap-b"); });
+    await page.locator('.viewer .obj[data-id="snap-b"]').click();
+    g = await dragBy('.viewer .obj[data-id="snap-b"] .handle.h-e', 17);
+    b = await objB();
+    check(Math.abs(b.w - 100) < 1e-6 && Math.abs(b.x - 100) < 1e-6, `a resized edge snaps too (width ${b.w.toFixed(2)})`);
+    await page.evaluate(() => { const doc = window.laserPdf.active; doc.change("objects", () => (doc.objects = doc.objects.filter((o) => !o.id.startsWith("snap-")))); });
+  }
+
+  console.log("Pinch zoom");
+  {
+    const cdp = await page.context().newCDPSession(page);
+    await cdp.send("Emulation.setTouchEmulationEnabled", { enabled: true, maxTouchPoints: 5 });
+    const vb = await page.locator(".viewer").boundingBox();
+    const cx = vb.x + vb.width / 2;
+    const cy = vb.y + vb.height / 2;
+    const touch = (type, pts) => cdp.send("Input.dispatchTouchEvent", { type, touchPoints: pts.map(([x, y], id) => ({ x, y, id })) });
+    await touch("touchStart", [[cx - 50, cy], [cx + 50, cy]]);
+    for (const d of [70, 90, 100]) {
+      await touch("touchMove", [[cx - d, cy], [cx + d, cy]]);
+      await page.waitForTimeout(40);
+    }
+    await touch("touchEnd", []);
+    await page.waitForTimeout(100);
+    check(Math.abs((await zoomScale()) - 2) < 0.02, `spreading two fingers zooms in (to ${Math.round((await zoomScale()) * 100)}%)`);
+    await touch("touchStart", [[cx - 100, cy], [cx + 100, cy]]);
+    await touch("touchMove", [[cx - 50, cy], [cx + 50, cy]]);
+    await page.waitForTimeout(60);
+    await touch("touchEnd", []);
+    await page.waitForTimeout(100);
+    check(Math.abs((await zoomScale()) - 1) < 0.02, `pinching zooms out again (to ${Math.round((await zoomScale()) * 100)}%)`);
+    // A stroke started by one finger is dropped when a second finger turns it into a pinch.
+    const inks = () => page.evaluate(() => window.laserPdf.active.objects.filter((o) => o.type === "ink").length);
+    await page.evaluate(() => window.laserPdf.setTool("draw"));
+    const before = await inks();
+    await touch("touchStart", [[cx - 40, cy]]);
+    for (let i = 1; i <= 4; i++) await touch("touchMove", [[cx - 40 + i * 15, cy + i * 5]]);
+    await touch("touchEnd", []);
+    await page.waitForTimeout(150);
+    check((await inks()) === before + 1, "one finger still draws with the pen");
+    await page.evaluate(() => window.laserPdf.setTool("draw"));
+    const inks0 = await inks();
+    await touch("touchStart", [[cx - 40, cy]]);
+    await touch("touchMove", [[cx - 30, cy + 10]]);
+    await touch("touchStart", [[cx - 30, cy + 10], [cx + 60, cy]]);
+    await touch("touchMove", [[cx - 50, cy + 10], [cx + 80, cy]]);
+    await page.waitForTimeout(60);
+    await touch("touchEnd", []);
+    await page.waitForTimeout(150);
+    check((await inks()) === inks0, "a pinch does not leave a half-drawn stroke");
+    // An object dragged by one finger goes back where it was when a second finger starts a pinch.
+    await page.evaluate(() => {
+      window.laserPdf.setTool("select");
+      window.laserPdf.viewer.zoomTo(1);
+      const doc = window.laserPdf.active;
+      const p = doc.pages[window.laserPdf.viewer.currentIndex].id;
+      doc.change("objects", () => doc.objects.push({ id: "pinch-box", page: p, type: "shape", shape: "rect", x: 150, y: 150, w: 120, h: 80, rot: 0, opacity: 1, stroke: "#2563eb", fill: "#cfe8ff", width: 2 }));
+    });
+    await page.waitForTimeout(150);
+    const pb = await page.locator('.viewer .obj[data-id="pinch-box"]').boundingBox();
+    const px = pb.x + pb.width / 2;
+    const py = pb.y + pb.height / 2;
+    // A tap selects it; a selected object can then be dragged with one finger.
+    await touch("touchStart", [[px, py]]);
+    await touch("touchEnd", []);
+    await page.waitForTimeout(80);
+    await touch("touchStart", [[px, py]]);
+    await touch("touchMove", [[px + 20, py + 10]]);
+    await touch("touchMove", [[px + 40, py + 20]]);
+    await page.waitForTimeout(60);
+    const dragging = await page.evaluate(() => window.laserPdf.active.obj("pinch-box").x);
+    check(dragging > 155, `a selected object can be dragged with one finger (x ${dragging.toFixed(1)})`);
+    await touch("touchMove", [[px + 20, py + 10]]);
+    await touch("touchMove", [[px + 40, py + 20]]);
+    await touch("touchStart", [[px + 40, py + 20], [px + 160, py + 20]]);
+    await touch("touchMove", [[px + 30, py + 20], [px + 170, py + 20]]);
+    await page.waitForTimeout(60);
+    await touch("touchEnd", []);
+    await page.waitForTimeout(150);
+    const pbox = await page.evaluate(() => { const o = window.laserPdf.active.obj("pinch-box"); return [o.x, o.y]; });
+    check(pbox[0] === 150 && pbox[1] === 150, `a pinch puts an object being dragged back in place (${pbox})`);
+    await page.evaluate(() => { const doc = window.laserPdf.active; doc.change("objects", () => (doc.objects = doc.objects.filter((o) => o.id !== "pinch-box"))); });
+    await page.evaluate(() => { window.laserPdf.setTool("select"); window.laserPdf.viewer.zoomTo(1); });
+    await cdp.send("Emulation.setTouchEmulationEnabled", { enabled: false });
+    await cdp.detach();
+  }
+
+  console.log("Shortcuts dialog");
+  await page.evaluate(() => window.laserPdf.cmd("shortcuts").run());
+  const sc = await page.evaluate(() => ({
+    groups: document.querySelectorAll(".modal .sc-group").length,
+    labels: [...document.querySelectorAll(".modal .sc-group span")].map((e) => e.textContent),
+    tools: document.querySelectorAll(".modal .sc-tool").length,
+    keys: [...document.querySelectorAll(".modal .sc-group kbd")].map((e) => e.textContent),
+  }));
+  check(sc.groups === 5, `shortcuts are grouped (${sc.groups} groups)`);
+  check(sc.tools === 15, `all 15 tools are listed (${sc.tools})`);
+  check(["U", "K", "I", "V", "N"].every((k) => sc.keys.includes(k)), "every tool key is listed on its own row, including U, K and I");
+  check(!sc.labels.some((l) => /^(tb|sc)_/.test(l)), "every shortcut has a translated label");
+  check(sc.keys.some((k) => k.includes("Tab")) && sc.keys.some((k) => k.endsWith("+X")), "switching tabs and cut are listed");
+  await page.keyboard.press("Escape");
+  await page.waitForSelector(".modal-back", { state: "detached", timeout: 3000 }).catch(() => {});
+  check((await page.locator(".modal-back").count()) === 0, "Escape closes the shortcuts dialog");
+
   console.log("Back and forward");
   await page.evaluate(() => window.laserPdf.viewer.scrollToPage(0));
   await page.fill(".page-input", "3");
@@ -733,12 +1060,14 @@ try {
   }, Array.from(readFileSync(sample)));
   await openWithPath();
   await page.waitForTimeout(200);
+  await page.evaluate(() => window.laserPdf.viewer.zoomTo(1.37));
   await page.evaluate(() => window.laserPdf.viewer.scrollToPage(2));
   await page.evaluate(() => window.laserPdf.closeDoc(window.laserPdf.active));
   await openWithPath();
   await page.waitForTimeout(300);
-  const resumed = await page.evaluate(() => ({ i: window.laserPdf.viewer.currentIndex, name: window.laserPdf.active.name }));
+  const resumed = await page.evaluate(() => ({ i: window.laserPdf.viewer.currentIndex, name: window.laserPdf.active.name, scale: window.laserPdf.viewer.scale, fit: window.laserPdf.viewer.fit }));
   check(resumed.name === "resume.pdf" && resumed.i === 2, `a file opens again at the page it was left on (page ${resumed.i + 1})`);
+  check(Math.abs(resumed.scale - 1.37) < 1e-6 && resumed.fit === null, `and at the zoom it was left at (${Math.round(resumed.scale * 100)}%)`);
   check(/3/.test(await page.locator(".toast").last().textContent()), "and says which page that is");
   await page.evaluate(() => window.laserPdf.closeDoc(window.laserPdf.active));
 
@@ -866,6 +1195,7 @@ try {
   const desk = await browser.newPage({ viewport: { width: 1300, height: 1000 } });
   desk.on("pageerror", (e) => errors.push("desktop: " + e.message));
   await desk.addInitScript(fakeDesktop, []);
+  await desk.addInitScript(() => localStorage.setItem("laserpdf.prefs", JSON.stringify({ tourDone: true })));
   await desk.goto(url);
   await desk.waitForSelector(".welcome-action.primary");
   await desk.waitForFunction(() => window.laserPdf.recovery.enabled);
@@ -889,6 +1219,7 @@ try {
   const again = await browser.newPage({ viewport: { width: 1300, height: 1000 } });
   again.on("pageerror", (e) => errors.push("desktop: " + e.message));
   await again.addInitScript(fakeDesktop, left);
+  await again.addInitScript(() => localStorage.setItem("laserpdf.prefs", JSON.stringify({ tourDone: true })));
   await again.goto(url);
   await again.waitForSelector(".modal-back.show .recovery-list", { timeout: 10000 });
   check(/crash\.pdf/.test(await again.locator(".recovery-list").textContent()), "the next start offers to recover the document");
@@ -909,6 +1240,146 @@ try {
   });
   check((await again.evaluate(() => window.__files.size)) === 0, "saving a document removes its recovery files");
   await again.close();
+
+  console.log("PDFium page rendering");
+  {
+    const pdfs = await renderPdfs();
+    const openBytes = (name, bytes) => page.evaluate(async ([name, b]) => {
+      await window.laserPdf.openFiles([{ name, bytes: new Uint8Array(b) }]);
+    }, [name, Array.from(bytes)]);
+    /** Waits for page `i` to be drawn by `engine` and returns its pixels with the page size. */
+    const raster = (i, engine) => page.evaluate(async ([i, engine]) => {
+      const v = window.laserPdf.viewer;
+      const id = window.laserPdf.active.pages[i].id;
+      v.scrollToPage(i);
+      for (let t = 0; t < 200; t++) {
+        const c = document.querySelector(`.page[data-page="${id}"] .page-raster`);
+        if (c && c.dataset.engine === engine && c.width > 10) {
+          const d = c.getContext("2d").getImageData(0, 0, c.width, c.height);
+          return { w: c.width, h: c.height, px: Array.from(d.data) };
+        }
+        await new Promise((r) => setTimeout(r, 50));
+      }
+      return null;
+    }, [i, engine]);
+    const useEngine = (name) => page.evaluate((name) => {
+      localStorage.setItem("laserpdf.renderer", name);
+      const v = window.laserPdf.viewer;
+      // Drop the drawn pages so they are drawn again with the other engine.
+      for (const p of window.laserPdf.active.pages) {
+        const pv = v.views.get(p.id);
+        if (pv) pv.renderedScale = 0;
+        v.refreshPage(p.id);
+      }
+    }, name);
+    // Isolated dark pixels above a lighter one below: the dots the old renderer left on round letters.
+    const dots = (r) => {
+      const g = (x, y) => 255 - r.px[(y * r.w + x) * 4];
+      let n = 0;
+      for (let y = 1; y < r.h - 1; y++)
+        for (let x = 1; x < r.w - 1; x++) {
+          const c = g(x, y);
+          if (c > 90 && g(x, y - 1) < 30 && g(x, y + 1) > 150 && g(x - 1, y) < c * 0.4 && g(x + 1, y) < c * 0.4) n++;
+        }
+      return n;
+    };
+    const ink = (r, test) => {
+      let n = 0;
+      for (let i = 0; i < r.px.length; i += 4) if (test(r.px[i], r.px[i + 1], r.px[i + 2])) n++;
+      return n;
+    };
+    /** Mean difference of two renders of the same page, on a coarse grid (0 = same picture). */
+    const diff = (a, b) => {
+      if (!a || !b || Math.abs(a.w - b.w) > 1 || Math.abs(a.h - b.h) > 1) return 255;
+      let sum = 0, n = 0;
+      for (let y = 0; y < Math.min(a.h, b.h); y += 4)
+        for (let x = 0; x < Math.min(a.w, b.w); x += 4) {
+          const i = (y * a.w + x) * 4, j = (y * b.w + x) * 4;
+          sum += Math.abs(a.px[i] - b.px[j]) + Math.abs(a.px[i + 2] - b.px[j + 2]);
+          n += 2;
+        }
+      return sum / n;
+    };
+
+    await openBytes("render.pdf", pdfs.main);
+    await page.evaluate(() => window.laserPdf.viewer.zoomTo(1.5));
+    const pd = await raster(0, "pdfium");
+    check(pd !== null, "pages are drawn with PDFium");
+    await useEngine("pdfjs");
+    const pj = await raster(0, "pdfjs");
+    await useEngine("pdfium");
+    check(pd && pj && dots(pd) < dots(pj) * 0.5, `fewer stray dots on letters at 150% than with pdf.js (${pd && dots(pd)} vs ${pj && dots(pj)})`);
+    check(pd && ink(pd, (r, g, b) => Math.max(r, g, b) - Math.min(r, g, b) > 40) === 0, "PDFium text has no coloured edges");
+    check(diff(pd, pj) < 6, `PDFium and pdf.js draw the same page (difference ${diff(pd, pj).toFixed(2)})`);
+    // A white redaction box over the first lines: the text under it is taken out of the drawn page.
+    await page.evaluate(() => {
+      const doc = window.laserPdf.active;
+      const pid = doc.pages[0].id;
+      doc.change("objects", () => doc.objects.push({ id: "pdfium-redact", page: pid, type: "shape", shape: "rect", x: 40, y: 30, w: 400, h: 60, rot: 0, opacity: 1, stroke: null, fill: "#ffffff", width: 1, redact: true }));
+    });
+    let erasedPd = null;
+    for (let t = 0; t < 60 && !erasedPd; t++) {
+      await page.waitForTimeout(100);
+      if (await page.evaluate(() => { const v = window.laserPdf.viewer; return !!v.views.get(window.laserPdf.active.pages[0].id)?.erased; })) erasedPd = await raster(0, "pdfium");
+    }
+    const under = (() => {
+      if (!erasedPd) return -1;
+      const k = erasedPd.w / 595;
+      let n = 0;
+      for (let y = Math.round(35 * k); y < Math.round(85 * k); y++)
+        for (let x = Math.round(50 * k); x < Math.round(430 * k); x++) if (erasedPd.px[(y * erasedPd.w + x) * 4] < 128) n++;
+      return n;
+    })();
+    check(under === 0, `a page with removed text is drawn with PDFium too, without that text (${under} dark px under the box)`);
+    await page.evaluate(() => { const doc = window.laserPdf.active; doc.change("objects", () => (doc.objects = doc.objects.filter((o) => o.id !== "pdfium-redact"))); });
+    const fieldPage = await raster(1, "pdfium");
+    const sx = fieldPage.w / 595;
+    const inField = (r, g, b) => r < 120 && g < 120 && b < 120;
+    const fieldInk = (() => {
+      let n = 0;
+      for (let y = Math.round((842 - 640) * sx); y < Math.round((842 - 600) * sx); y++)
+        for (let x = Math.round(100 * sx); x < Math.round(400 * sx); x++) {
+          const i = (y * fieldPage.w + x) * 4;
+          if (inField(fieldPage.px[i], fieldPage.px[i + 1], fieldPage.px[i + 2])) n++;
+        }
+      return n;
+    })();
+    check(fieldInk === 0, `form field values are not drawn into the page (the HTML field shows them) (${fieldInk} px)`);
+    check((await page.locator(".viewer .annotationLayer input").count()) > 0, "the form field is still an HTML field");
+    const notePage = await raster(2, "pdfium");
+    const red = ink(notePage, (r, g, b) => r > 180 && g < 90 && b < 90);
+    check(red > 500, `notes in the file are drawn (${red} red px)`);
+    const rotPd = await raster(3, "pdfium");
+    await useEngine("pdfjs");
+    const rotPj = await raster(3, "pdfjs");
+    await useEngine("pdfium");
+    check(rotPd && rotPd.w > rotPd.h && diff(rotPd, rotPj) < 6, `a page turned by the file is drawn the right way (${rotPd?.w}x${rotPd?.h}, difference ${diff(rotPd, rotPj).toFixed(2)})`);
+    await page.evaluate(async () => {
+      const m = await import("/src/pages.ts");
+      const a = window.laserPdf.active;
+      m.rotatePages(a, [a.pages[3].id], 90);
+    });
+    await page.waitForTimeout(300);
+    const rot2Pd = await raster(3, "pdfium");
+    await useEngine("pdfjs");
+    const rot2Pj = await raster(3, "pdfjs");
+    await useEngine("pdfium");
+    check(rot2Pd && rot2Pd.h > rot2Pd.w && diff(rot2Pd, rot2Pj) < 6, `a page turned again in the app is drawn the right way (difference ${diff(rot2Pd, rot2Pj).toFixed(2)})`);
+    await page.evaluate(() => { window.laserPdf.active.markSaved(); window.laserPdf.closeDoc(window.laserPdf.active); });
+
+    await openBytes("turkish.pdf", pdfs.turkish);
+    await page.evaluate(() => window.laserPdf.viewer.zoomTo(2));
+    const trPd = await raster(0, "pdfium");
+    await useEngine("pdfjs");
+    const trPj = await raster(0, "pdfjs");
+    await useEngine("pdfium");
+    const dark = (r) => (r ? ink(r, (a) => a < 128) : 0);
+    check(dark(trPd) > dark(trPj) * 0.7, `Turkish letters in a font the file does not include are drawn (ş ğ ı Ş Ğ İ: ${dark(trPd)} vs ${dark(trPj)} px)`);
+    await page.evaluate(() => window.laserPdf.closeDoc(window.laserPdf.active));
+    const origin = new URL(url).origin;
+    const outside = requests.filter((u) => !u.startsWith(origin) && !/^(data|blob):/.test(u));
+    check(outside.length === 0, `no requests leave the computer${outside.length ? ": " + outside.slice(0, 3).join(", ") : ""}`);
+  }
 
   check(errors.length === 0, `no page errors${errors.length ? ": " + errors.join("; ") : ""}`);
 } catch (e) {

@@ -1,7 +1,7 @@
 import { DocSession } from "./doc";
-import { Viewer, PageView } from "./viewer";
+import { Viewer, PageView, MIN_SCALE, MAX_SCALE } from "./viewer";
 import { Interaction } from "./interact";
-import { editor, settings, saveSettings, prefs, savePrefs, loadPlace, savePlace, clearPlaces, type Tool, type Prefs } from "./state";
+import { editor, settings, saveSettings, prefs, savePrefs, loadPlace, savePlace, clearPlaces, TOOL_KEYS, type Tool, type Prefs } from "./state";
 import { t, lang, setLang, locale, LANGS, type Key, type Lang } from "./i18n";
 import { icon } from "./icons";
 import { h, toast, modal, confirmDialog, promptDialog, showMenu, colorButton, busy, type MenuItem, tooltipText } from "./ui";
@@ -21,7 +21,7 @@ const output = () => import("./output");
 import { rotatePages, deletePages, duplicatePages, insertBlank, insertFiles, isPdfFile, isImageFile, imageAsset } from "./pages";
 import {
   signatureDialog, pageNumbersDialog, watermarkDialog, propertiesDialog, insertBlankDialog, exportImageDialog,
-  compressDialog, shortcutsDialog, aboutDialog, logo, uprightBox, formatBytes, namedStampDialog, stampDateTime,
+  compressDialog, shortcutsDialog, featureTour, aboutDialog, logo, uprightBox, formatBytes, namedStampDialog, stampDateTime,
   linkDialog, cropDialog, bookletDialog,
 } from "./dialogs";
 import type { ImageObj, LinkObj, NoteObj, Obj, PageRef, ShapeObj, TextObj, FontFamily } from "./model";
@@ -29,10 +29,10 @@ import { displayRect, displaySize, pageRotation, uid } from "./model";
 import type { Fit, Layout } from "./viewer";
 import { linkTarget } from "./objects";
 import { Recovery } from "./recovery";
-import { PasswordCancelled, getTextItems } from "./engine";
+import { PasswordCancelled, getTextItems, getFileAnnotations, type FileAnnot } from "./engine";
 import { ensureFonts } from "./fonts";
 
-export const VERSION = "1.3.1";
+export const VERSION = "1.4.0";
 const MOD = /Mac|iPhone|iPad/.test(navigator.platform) ? "⌘" : "Ctrl";
 
 interface ToolDef {
@@ -90,10 +90,6 @@ interface Cmd {
   run: (anchor?: HTMLElement) => void;
 }
 
-const TOOL_KEYS: Record<string, Tool> = {
-  v: "select", h: "hand", e: "edittext", t: "text", m: "highlight", u: "underline", k: "strike",
-  p: "draw", i: "highlighter", r: "rect", o: "ellipse", l: "line", a: "arrow", w: "whiteout", n: "note",
-};
 
 interface Recent {
   path: string;
@@ -126,7 +122,7 @@ export class App {
   private statusHint!: HTMLSpanElement;
   private pageInput!: HTMLInputElement;
   private pageTotal!: HTMLSpanElement;
-  private zoomLabel!: HTMLButtonElement;
+  private zoomLabel!: HTMLInputElement;
   private backBtn!: HTMLButtonElement;
   private forwardBtn!: HTMLButtonElement;
   private cmds = new Map<string, Cmd>();
@@ -167,7 +163,7 @@ export class App {
     document.addEventListener(
       "mousedown",
       (e) => {
-        if ((e.target as Element).closest?.(".tool-btn, .icon-btn, .side-tab, .zoom-label, .tab, .tab-add, .rb-tab, .seg-btn, .thumb")) e.preventDefault();
+        if ((e.target as Element).closest?.(".tool-btn, .icon-btn, .side-tab, .zoom-menu-btn, .tab, .tab-add, .rb-tab, .seg-btn, .thumb")) e.preventDefault();
       },
       true,
     );
@@ -181,8 +177,9 @@ export class App {
       onPageCreated: (pv) => this.interaction.attach(pv),
       onPageLayout: (pv) => this.interaction?.renderPage(pv),
       onCurrentPage: (i) => this.onCurrentPage(i),
-      onScale: (s) => {
-        this.zoomLabel.textContent = Math.round(s * 100) + "%";
+      onPinchStart: () => this.interaction?.cancelGesture(),
+      onScale: () => {
+        this.showZoom();
         this.updateReadingBar();
         this.search?.repaint();
         this.updateCommandStates();
@@ -260,6 +257,12 @@ export class App {
     if (this.recovery.enabled) {
       await this.offerRecovery();
       setInterval(() => void this.recovery.save(this.docs), 30_000);
+    }
+    // Once, on the first start that shows the welcome screen (not over a file opened with the app).
+    if (!prefs.tourDone && !this.docs.length) {
+      prefs.tourDone = true;
+      savePrefs();
+      await featureTour((u) => platform.openUrl(u));
     }
   }
 
@@ -562,6 +565,7 @@ export class App {
     add({ id: "settings", label: t("settings"), icon: "settings", always: true, run: () => this.settingsDialog() });
     add({ id: "shortcuts", label: t("shortcuts"), icon: "keyboard", always: true, run: () => shortcutsDialog() });
     add({ id: "about", label: t("about"), icon: "file", always: true, run: () => aboutDialog(VERSION) });
+    add({ id: "tour", label: t("tourShow"), icon: "info", always: true, run: () => void featureTour((u) => platform.openUrl(u)) });
   }
 
   private cmd(id: string): Cmd {
@@ -659,8 +663,34 @@ export class App {
       }
     });
     this.pageInput.addEventListener("focus", () => this.pageInput.select());
-    this.zoomLabel = h("button", { class: "zoom-label", title: t("zoom") }, "100%");
-    this.zoomLabel.addEventListener("click", () =>
+    // The zoom field takes any percentage in the viewer's range; the arrow next to it lists presets.
+    const zoomTitle = `${t("zoom")} (${Math.round(MIN_SCALE * 100)}–${Math.round(MAX_SCALE * 100)}%)`;
+    this.zoomLabel = h("input", { class: "zoom-input", value: "100%", inputmode: "decimal", spellcheck: "false", autocomplete: "off", title: zoomTitle, "aria-label": zoomTitle });
+    const zoomMenuBtn = h("button", { class: "zoom-menu-btn", title: t("zoom"), "aria-label": t("zoom"), "aria-haspopup": "menu" }, icon("down", 14));
+    const zoomField = h("div", { class: "zoom-field" }, this.zoomLabel, zoomMenuBtn);
+    this.zoomLabel.addEventListener("keydown", (e) => {
+      // Digits, + and - must not reach the global shortcuts while typing.
+      e.stopPropagation();
+      if (e.key === "Enter") {
+        // Accepts "150", "150%" and a decimal comma ("137,5").
+        const v = parseFloat(this.zoomLabel.value.replace(/[%\s]/g, "").replace(",", "."));
+        if (Number.isFinite(v) && v > 0) this.viewer.zoomTo(v / 100);
+        this.showZoom(true);
+        this.viewer.el.focus({ preventScroll: true });
+      } else if (e.key === "Escape") {
+        this.showZoom(true);
+        this.viewer.el.focus({ preventScroll: true });
+      } else if (e.key === "ArrowUp" || e.key === "ArrowDown") {
+        e.preventDefault();
+        this.zoomStep(e.key === "ArrowUp" ? 1 : -1);
+        this.showZoom(true);
+        this.zoomLabel.select();
+      }
+    });
+    this.zoomLabel.addEventListener("focus", () => this.zoomLabel.select());
+    // Leaving the field without Enter puts the current zoom back.
+    this.zoomLabel.addEventListener("blur", () => this.showZoom(true));
+    zoomMenuBtn.addEventListener("click", () =>
       showMenu(
         [
           ...["fitAuto", "fitWidth", "fitPage"].map((id) => {
@@ -669,9 +699,13 @@ export class App {
           }),
           { label: t("actualSize"), shortcut: `${MOD}+0`, action: () => this.viewer.zoomTo(1) },
           { separator: true },
-          ...[0.5, 0.75, 1, 1.25, 1.5, 2, 3, 4].map((z) => ({ label: `${z * 100}%`, action: () => this.viewer.zoomTo(z) })),
+          ...[0.5, 0.75, 1, 1.25, 1.5, 2, 3, 4].map((z) => ({
+            label: `${z * 100}%`,
+            checked: !this.viewer.fit && Math.abs(this.viewer.scale - z) < 1e-3,
+            action: () => this.viewer.zoomTo(z),
+          })),
         ],
-        0, 0, this.zoomLabel,
+        0, 0, zoomField,
       ),
     );
     const group = (...els: HTMLElement[]) => h("div", { class: "st-group" }, ...els);
@@ -681,7 +715,7 @@ export class App {
       group(this.backBtn, this.forwardBtn),
       group(small(this.cmdBtn("layoutSingle", false)), small(this.cmdBtn("layoutDouble", false)), small(this.cmdBtn("layoutCover", false))),
       group(small(this.cmdBtn("prevPage", false)), h("div", { class: "page-nav" }, this.pageInput, this.pageTotal), small(this.cmdBtn("nextPage", false))),
-      group(small(this.cmdBtn("zoomOut", false)), this.zoomLabel, small(this.cmdBtn("zoomIn", false))),
+      group(small(this.cmdBtn("zoomOut", false)), zoomField, small(this.cmdBtn("zoomIn", false))),
     );
     this.updateNav();
   }
@@ -1000,18 +1034,70 @@ export class App {
     );
   }
 
-  /** Lists annotation objects grouped by page. */
+  private annotsRender = 0;
+
+  /**
+   * Lists annotations grouped by page: objects added in the app, which can be edited, and the
+   * annotations stored in the file, which are read once from pdf.js and only shown.
+   */
   private renderAnnotations(): void {
     const doc = this.active;
     if (!doc || this.sidebarTab !== "annots") return;
+    const token = ++this.annotsRender;
+    this.drawAnnotations(doc, null);
+    void Promise.all(
+      doc.pages.map(async (ref): Promise<[string, FileAnnot[]]> => {
+        const src = ref.src ? doc.sources.get(ref.src) : undefined;
+        if (!src) return [ref.id, []];
+        return [ref.id, await getFileAnnotations(await src.pdf.getPage(ref.index + 1))];
+      }),
+    )
+      .then((entries) => {
+        if (token === this.annotsRender && doc === this.active && this.sidebarTab === "annots") this.drawAnnotations(doc, new Map(entries));
+      })
+      .catch(() => {});
+  }
+
+  /** `file` is null while the file's own annotations are still being read. */
+  private drawAnnotations(doc: DocSession, file: Map<string, FileAnnot[]> | null): void {
     const ICON: Record<string, string> = { text: "text", image: "image", ink: "draw", shape: "rect", mark: "highlight", note: "note", link: "link" };
+    const FILE_ICON: Record<string, string> = {
+      Text: "note", FreeText: "text", Highlight: "highlight", Underline: "underline", Squiggly: "underline", StrikeOut: "strike",
+      Ink: "draw", Square: "rect", Circle: "ellipse", Line: "line", Polygon: "shapes", PolyLine: "shapes", Stamp: "stamp", FileAttachment: "file",
+    };
+    const FILE_KIND: Record<string, Key> = {
+      Text: "kind_note", FreeText: "kind_text", Highlight: "kind_mark", Underline: "kind_mark", Squiggly: "kind_mark", StrikeOut: "kind_mark",
+      Ink: "kind_ink", Square: "kind_shape", Circle: "kind_shape", Line: "kind_shape", Polygon: "kind_shape", PolyLine: "kind_shape", Stamp: "stamp",
+    };
+    const fileItem = (ref: PageRef, a: FileAnnot) => {
+      const label = a.text || (FILE_KIND[a.subtype] ? t(FILE_KIND[a.subtype]) : a.subtype);
+      const item = h("button", { class: "annot-item from-file", title: `${[label, a.author].filter(Boolean).join(" · ")}\n${t("annotFromFile")}` },
+        h("span", { class: "annot-icon", style: { color: a.color ?? "" } }, icon(FILE_ICON[a.subtype] ?? "file", 15)),
+        h("span", { class: "annot-text" },
+          h("span", { class: "annot-label" }, label.split("\n")[0]),
+          a.author ? h("span", { class: "annot-author" }, a.author) : null,
+        ),
+      );
+      item.addEventListener("click", () => {
+        const [x1, y1, x2, y2] = a.rect;
+        const x = Math.min(x1, x2) - ref.vx;
+        const y = ref.vy + ref.h - Math.max(y1, y2);
+        const w = Math.abs(x2 - x1);
+        const hh = Math.abs(y2 - y1);
+        this.jump(() => this.viewer.scrollToRect(ref.id, x, y, w, hh));
+        this.viewer.flashRect(ref.id, x, y, w, hh);
+      });
+      return item;
+    };
     const groups = doc.pages
-      .map((p, i) => ({ i, objs: doc.objectsOn(p.id).filter((o) => !(o.type === "shape" && o.cover)) }))
-      .filter((g) => g.objs.length);
+      .map((p, i) => ({ i, ref: p, objs: doc.objectsOn(p.id).filter((o) => !(o.type === "shape" && o.cover)), file: file?.get(p.id) ?? [] }))
+      .filter((g) => g.objs.length || g.file.length);
     if (!groups.length) {
-      this.annotsEl.replaceChildren(h("div", { class: "empty-note" }, t("noAnnotations")));
+      // Wait for the file's annotations before saying there are none.
+      this.annotsEl.replaceChildren(...(file ? [h("div", { class: "empty-note" }, t("noAnnotations"))] : []));
       return;
     }
+    const scroll = this.annotsEl.scrollTop;
     this.annotsEl.replaceChildren(
       ...groups.map((g) =>
         h("div", { class: "annot-group" },
@@ -1033,11 +1119,20 @@ export class App {
               else if (o.type === "link") void this.editLink(o);
               else if (o.type === "text") this.interaction.startEdit(o.id);
             });
+            item.addEventListener("contextmenu", (e) => {
+              e.preventDefault();
+              showMenu([{ label: t("delete"), icon: "trash", danger: true, action: () => {
+                editor.select(o.id);
+                this.interaction.deleteSelected();
+              } }], e.clientX, e.clientY);
+            });
             return item;
           }),
+          ...g.file.map((a) => fileItem(g.ref, a)),
         ),
       ),
     );
+    this.annotsEl.scrollTop = scroll;
   }
 
   private get reading(): boolean {
@@ -1557,7 +1652,7 @@ export class App {
     const doc = this.active;
     this.renderTabs();
     this.updateToolbar();
-    this.zoomLabel.textContent = Math.round(this.viewer.scale * 100) + "%";
+    this.showZoom();
     if (doc) {
       this.pageTotal.textContent = `/ ${doc.pages.length}`;
       this.pageInput.value = String(this.viewer.currentIndex + 1);
@@ -2244,7 +2339,7 @@ export class App {
       [
         item("saveAs"), item("properties"), item("closeTab"),
         { separator: true },
-        item("commands"), item("settings"), item("shortcuts"), item("about"),
+        item("commands"), item("settings"), item("shortcuts"), item("tour"), item("about"),
       ],
       0, 0, anchor,
     );
@@ -2486,10 +2581,16 @@ export class App {
   }
 
   private zoomStep(dir: number): void {
-    const steps = [0.25, 0.33, 0.5, 0.67, 0.75, 0.9, 1, 1.1, 1.25, 1.5, 1.75, 2, 2.5, 3, 4, 5, 6, 8];
+    const steps = [0.1, 0.15, 0.2, 0.25, 0.33, 0.5, 0.67, 0.75, 0.9, 1, 1.1, 1.25, 1.5, 1.75, 2, 2.5, 3, 4, 5, 6, 8];
     const s = this.viewer.scale;
-    const next = dir > 0 ? steps.find((x) => x > s + 0.01) ?? 8 : [...steps].reverse().find((x) => x < s - 0.01) ?? 0.25;
+    const next = dir > 0 ? steps.find((x) => x > s + 0.01) ?? MAX_SCALE : [...steps].reverse().find((x) => x < s - 0.01) ?? MIN_SCALE;
     this.viewer.zoomTo(next);
+  }
+
+  /** Shows the current zoom in the zoom field, unless the user is typing in it. */
+  private showZoom(force = false): void {
+    if (!this.zoomLabel || (!force && document.activeElement === this.zoomLabel)) return;
+    this.zoomLabel.value = Math.round(this.viewer.scale * 100) + "%";
   }
 
   // ------------------------------------------------------------- keyboard

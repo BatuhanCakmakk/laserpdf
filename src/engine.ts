@@ -53,6 +53,44 @@ export async function loadPdf(
   }
 }
 
+/** An annotation stored in the PDF itself (made in another app), as listed in the Notes panel. */
+export interface FileAnnot {
+  subtype: string;
+  text: string;
+  author: string;
+  /** [x1, y1, x2, y2] in PDF user space. */
+  rect: [number, number, number, number];
+  color: string | null;
+}
+
+const annotCache = new WeakMap<PDFPageProxy, Promise<FileAnnot[]>>();
+// Links are listed by the app's own link objects, form fields are not notes, and popups belong to
+// the note they open.
+const NOT_NOTES = new Set(["Link", "Widget", "Popup"]);
+
+/** Annotations of a page as stored in the file, without links and form fields. */
+export function getFileAnnotations(page: PDFPageProxy): Promise<FileAnnot[]> {
+  let p = annotCache.get(page);
+  if (!p) {
+    p = page
+      .getAnnotations({ intent: "display" })
+      .then((list) =>
+        (list as Array<Record<string, any>>)
+          .filter((a) => !NOT_NOTES.has(a.subtype) && Array.isArray(a.rect) && a.rect.length === 4)
+          .map((a) => ({
+            subtype: String(a.subtype),
+            text: String(a.contentsObj?.str ?? "").trim(),
+            author: String(a.titleObj?.str ?? "").trim(),
+            rect: a.rect as [number, number, number, number],
+            color: a.color && a.color.length >= 3 ? `rgb(${a.color[0]}, ${a.color[1]}, ${a.color[2]})` : null,
+          })),
+      )
+      .catch(() => []);
+    annotCache.set(page, p);
+  }
+  return p;
+}
+
 export interface TextItemInfo {
   str: string;
   /** Box in unrotated page coordinates (top-left origin, points). */

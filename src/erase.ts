@@ -853,7 +853,7 @@ export function libDoc(src: Source): Promise<PDFDocument | null> {
  * The page with the text under `covers` removed, as a one-page pdf.js document for the editor
  * (null when nothing could be removed), and the ids of the covers that no longer need painting.
  */
-export async function erasedPage(src: Source, ref: PageRef, covers: ShapeObj[]): Promise<{ pdf: PDFDocumentProxy | null; clean: Set<string> }> {
+export async function erasedPage(src: Source, ref: PageRef, covers: ShapeObj[]): Promise<{ pdf: PDFDocumentProxy | null; bytes?: Uint8Array; clean: Set<string> }> {
   const lib = await libDoc(src);
   if (!lib) return { pdf: null, clean: new Set() };
   const out = await PDFDocument.create();
@@ -861,6 +861,8 @@ export async function erasedPage(src: Source, ref: PageRef, covers: ShapeObj[]):
   out.addPage(page);
   const { clean, changed } = eraseText(out, page, ref, covers);
   if (!changed) return { pdf: null, clean };
-  const { pdf } = await loadPdf(await out.save());
-  return { pdf, clean };
+  const bytes = await out.save();
+  // pdf.js may take over the buffer it is given, so the page renderer gets its own copy.
+  const { pdf } = await loadPdf(bytes.slice());
+  return { pdf, bytes, clean };
 }

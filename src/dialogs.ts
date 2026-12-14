@@ -1,5 +1,6 @@
-import { t, locale, type Key } from "./i18n";
+import { t, locale, lang, type Key } from "./i18n";
 import { h, modal } from "./ui";
+import { TOOL_KEYS } from "./state";
 import { icon } from "./icons";
 import type { DocSession } from "./doc";
 import type { PageRef, TextObj } from "./model";
@@ -638,21 +639,96 @@ export async function bookletDialog(): Promise<{ sheet: "a4" | "a3" | "double"; 
   return ok ? { sheet: sheet.value as "a4" | "a3" | "double", rtl: bind.value === "right" } : null;
 }
 
+// ------------------------------------------------------------ first-run tour
+
+/** What sets LaserPDF apart, in four short steps; shown once on first start and from the commands. */
+export async function featureTour(openUrl: (url: string) => void): Promise<void> {
+  const mcpUrl = lang === "tr"
+    ? "https://github.com/BatuhanCakmakk/laserpdf/blob/main/README.tr.md#yapay-zek%C3%A2-asistanlar%C4%B1yla-kullan%C4%B1m-mcp"
+    : "https://github.com/BatuhanCakmakk/laserpdf#use-with-ai-assistants-mcp";
+  const steps: { icon: string; title: Key; text: Key; vars?: Record<string, string>; link?: boolean }[] = [
+    { icon: "edittext", title: "tour1Title", text: "tour1Text", vars: { tool: t("tb_edittext") } },
+    { icon: "whiteout", title: "tour2Title", text: "tour2Text", vars: { tool: t("tb_whiteout") } },
+    { icon: "ocr", title: "tour3Title", text: "tour3Text", vars: { tab: t("tab_tools"), table: t("tb_table") } },
+    { icon: "lock", title: "tour4Title", text: "tour4Text", link: true },
+  ];
+  let i = 0;
+  const step = h("div", { class: "tour-step", "aria-live": "polite" });
+  const dots = h("div", { class: "tour-dots", "aria-hidden": "true" }, ...steps.map(() => h("span")));
+  let next: HTMLElement | null = null;
+  let skip: HTMLElement | null = null;
+  const show = () => {
+    const st = steps[i];
+    step.replaceChildren(
+      h("div", { class: "tour-icon" }, icon(st.icon, 28)),
+      h("h3", {}, t(st.title)),
+      h("p", {}, t(st.text, st.vars)),
+      ...(st.link ? [h("button", { class: "link-btn", onclick: () => openUrl(mcpUrl) }, t("tourMcpLink"))] : []),
+    );
+    dots.querySelectorAll("span").forEach((d, k) => d.classList.toggle("on", k === i));
+    const last = i === steps.length - 1;
+    if (next) next.textContent = t(last ? "tourDone" : "tourNext");
+    // .btn sets display, which the hidden attribute alone would not override.
+    if (skip) skip.style.display = last ? "none" : "";
+  };
+  show();
+  await modal<"next" | "skip">({
+    title: t("tourTitle"),
+    body: h("div", { class: "tour" }, step, dots),
+    buttons: [{ label: t("tourSkip"), value: "skip" }, { label: t("tourNext"), value: "next", primary: true }],
+    cancelValue: "skip",
+    onOpen: (root) => {
+      next = root.querySelector(".modal-foot .btn.primary");
+      skip = root.querySelector(".modal-foot .btn:not(.primary)");
+      show();
+    },
+    validate: (v) => {
+      if (v !== "next" || i === steps.length - 1) return true;
+      i++;
+      show();
+      return false;
+    },
+  });
+}
+
 // ------------------------------------------------------------ shortcuts etc.
 
 export function shortcutsDialog(): void {
   const mod = /Mac|iPhone|iPad/.test(navigator.platform) ? "⌘" : "Ctrl";
-  const rows: [Key, string][] = [
-    ["sc_open", `${mod}+O`], ["sc_save", `${mod}+S`], ["sc_saveAs", `${mod}+Shift+S`], ["sc_print", `${mod}+P`],
-    ["sc_find", `${mod}+F`], ["sc_undo", `${mod}+Z / ${mod}+Y`], ["sc_zoom", `${mod}+ + / ${mod}+ − / ${mod}+0`],
-    ["sc_tools", "V H E T P M R O L A W N"], ["sc_delete", "Delete"], ["sc_dup", `${mod}+D`],
-    ["sc_copy", `${mod}+C / ${mod}+V`], ["sc_nudge", "← ↑ → ↓ (Shift ×10)"], ["sc_pages", "PgUp / PgDn / Home / End"],
-    ["sc_closeTab", `${mod}+W`], ["readingMode", `${mod}+H`], ["presentation", "F5"], ["commandSearch", `${mod}+K`],
-    ["goBack", "Alt+←"], ["goForward", "Alt+→"], ["sc_esc", "Esc"],
+  // One row per tool, with the key that picks it.
+  const tools = Object.entries(TOOL_KEYS).map(([k, tool]): [string, string] => [t(`tb_${tool}` as Key), k.toUpperCase()]);
+  const groups: [Key, [Key, string][]][] = [
+    ["sc_group_file", [
+      ["sc_open", `${mod}+O`], ["sc_save", `${mod}+S`], ["sc_saveAs", `${mod}+Shift+S`], ["sc_print", `${mod}+P`],
+      ["sc_closeTab", `${mod}+W`], ["sc_switchTab", `${mod}+(Shift)+Tab`], ["commandSearch", `${mod}+K`],
+    ]],
+    ["tab_view", [
+      ["sc_zoom", `${mod}+ + / − / 0`], ["readingMode", `${mod}+H`], ["presentation", "F5"], ["sc_find", `${mod}+F`],
+    ]],
+    ["sc_group_nav", [
+      ["sc_pages", "PgUp / PgDn / Home / End"], ["goBack", "Alt+←"], ["goForward", "Alt+→"],
+    ]],
+    ["tab_edit", [
+      ["sc_undo", `${mod}+Z / ${mod}+Y`], ["sc_copy", `${mod}+C / ${mod}+V`], ["cut", `${mod}+X`], ["sc_dup", `${mod}+D`],
+      ["sc_delete", "Delete"], ["sc_nudge", "← ↑ → ↓ (Shift ×10)"], ["sc_esc", "Esc"],
+    ]],
   ];
+  const section = (title: Key, rows: [string, string][]) =>
+    h("section", { class: "sc-group" },
+      h("h3", {}, t(title)),
+      h("div", { class: "shortcuts" }, ...rows.flatMap(([label, keys]) => [h("span", {}, label), h("kbd", {}, keys)])),
+    );
   modal({
     title: t("shortcutsTitle"),
-    body: h("div", { class: "shortcuts" }, ...rows.flatMap(([k, v]) => [h("span", {}, t(k)), h("kbd", {}, v)])),
+    wide: true,
+    body: h("div", { class: "sc-groups" },
+      ...groups.map(([title, rows]) => section(title, rows.map(([k, v]) => [t(k), v]))),
+      // Tools: a compact grid of key + name across the whole width.
+      h("section", { class: "sc-group sc-tools" },
+        h("h3", {}, t("tab_tools")),
+        h("div", { class: "sc-tool-grid" }, ...tools.map(([label, key]) => h("div", { class: "sc-tool" }, h("kbd", {}, key), h("span", {}, label)))),
+      ),
+    ),
     buttons: [{ label: t("ok"), value: true, primary: true }],
     cancelValue: false,
   });

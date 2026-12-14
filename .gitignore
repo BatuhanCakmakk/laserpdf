@@ -6,5 +6,6 @@ test-results
 playwright-report
 *.log
 public/pdfjs
+public/pdfium
 public/fonts
 public/tesseract

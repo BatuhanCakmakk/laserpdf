@@ -10,8 +10,8 @@ A lightweight, fast **PDF viewer and editor for Windows**. It edits the text tha
 
 ![LaserPDF](docs/banner.png)
 
-- **Small:** built with [Tauri](https://tauri.app), so it uses the web engine that ships with Windows (WebView2) instead of bundling a browser like Electron apps do. The Store package is about 38 MB, most of it fonts for Chinese, Japanese and Korean and the text recognition models.
-- **Rendering:** [pdf.js](https://mozilla.github.io/pdf.js/) (Firefox's PDF engine). **Editing and saving:** [pdf-lib](https://pdf-lib.js.org/).
+- **Small:** built with [Tauri](https://tauri.app), so it uses the web engine that ships with Windows (WebView2) instead of bundling a browser like Electron apps do. The Store package is about 40 MB, most of it fonts for Chinese, Japanese and Korean and the text recognition models.
+- **Rendering:** [PDFium](https://pdfium.googlesource.com/pdfium/) (the PDF engine of Chrome and Edge) draws the pages; [pdf.js](https://mozilla.github.io/pdf.js/) (Firefox's PDF engine) provides text selection, links and form fields. **Editing and saving:** [pdf-lib](https://pdf-lib.js.org/).
 - **13 languages:** English, Turkish, German, Spanish, French, Italian, Polish, Portuguese (Brazil), Russian, Indonesian, Japanese, Korean and Chinese (Simplified). The system language is picked on first start. Light and dark themes.
 - **Works with AI assistants:** a built-in [MCP server](#use-with-ai-assistants-mcp) lets Claude Desktop and other MCP clients work with your PDFs on your PC.
 
@@ -25,7 +25,7 @@ A lightweight, fast **PDF viewer and editor for Windows**. It edits the text tha
 
 ### Viewing
 - Fast on-demand rendering: documents with hundreds of pages open instantly
-- Zoom (Ctrl + wheel, automatic, fit width or page), page navigation, thumbnails and bookmarks panel
+- Zoom (Ctrl + wheel, pinch on touch screens, automatic, fit width or page, or type any value from 10% to 800%), page navigation, thumbnails and bookmarks panel
 - One page, two pages side by side, or two pages with the cover alone
 - Back and forward (Alt+← / Alt+→ or the mouse side buttons) after following a link, a bookmark or a page number
 - Files reopen at the page and zoom where you left them
@@ -34,7 +34,9 @@ A lightweight, fast **PDF viewer and editor for Windows**. It edits the text tha
 - Tabs for several documents, recent files, presentation mode (F5)
 - Reading mode (Ctrl+H): only the pages and a small bar, a comfortable page width, normal, sepia or night page tone, full screen
 - Opening another PDF while LaserPDF is running opens it in a new tab
+- Sharp text at every zoom level: pages are drawn by PDFium in a background worker, so large and complex pages do not hold up the window
 - Tools grouped in tabs (Home, Comment, Edit, Pages, Tools, View), **command search** (Ctrl+K) to find any action by name, and a Settings window (default zoom and page layout, language, theme, default PDF app)
+- A short tour on first start; the keyboard shortcuts window lists every shortcut by group
 
 ### Editing
 - **Edit existing text:** click a line and type. The old text is removed from the page and the new text is written in its place without damaging colored or patterned backgrounds. Size, color and bold/italic are kept; the font is replaced with the closest match (letter widths are identical for Arial/Helvetica, Times, Courier and Calibri).
@@ -48,8 +50,8 @@ A lightweight, fast **PDF viewer and editor for Windows**. It edits the text tha
 - **Links:** draw an area that opens a web address or goes to a page of the document
 - **Sticky notes** saved as real PDF note annotations
 - **Form filling:** text fields, checkboxes and drop-down lists
-- Every object can be moved, resized, rotated, duplicated, copied and pasted
-- **Annotations** panel listing every comment page by page
+- Every object can be moved, resized, rotated, duplicated, copied and pasted. **Alignment guides** line it up with the page center and the edges and centers of other objects (hold Alt to place it freely)
+- **Annotations** panel listing every comment page by page, including notes and highlights already in the file with their author; click one to see it on the page, right-click your own to delete it
 - Undo / redo (150 steps); undoing every change leaves nothing to save
 - **Recovery:** unsaved work is kept every 30 seconds and offered back if LaserPDF closes unexpectedly
 
@@ -59,7 +61,7 @@ A lightweight, fast **PDF viewer and editor for Windows**. It edits the text tha
 - Insert pages from other PDFs or images; drop files onto the sidebar
 - Extract selected pages to a new PDF, split a document into files of N pages
 - **Crop** pages to a selected area (this page, all pages or the selected ones); the content outside is hidden, not deleted
-- **Bookmarks:** add, rename, reorder, nest and delete
+- **Bookmarks:** add, rename, delete, and drag to reorder or nest
 - Flatten a page (turn it into an image for **permanent redaction**)
 
 ### Tools
@@ -162,7 +164,7 @@ LaserPDF works offline. It has no account, no ads, no analytics and makes no net
 | Alt+← / Alt+→ | Back / Forward |
 | Ctrl+Z / Ctrl+Y | Undo / Redo |
 | Ctrl + / Ctrl − / Ctrl+0 | Zoom in / Zoom out / 100% |
-| Ctrl+Tab, Ctrl+W | Switch tabs, close tab |
+| Ctrl+Tab / Ctrl+Shift+Tab, Ctrl+W | Next / previous tab, close tab |
 | Ctrl+H / Esc | Start / leave reading mode |
 | F5 / Esc | Start / leave presentation mode |
 | Space (hold) | Temporary hand tool |
@@ -171,8 +173,9 @@ LaserPDF works offline. It has no account, no ads, no analytics and makes no net
 | P I | Pen, Highlighter |
 | R O L A | Rectangle, Ellipse, Line, Arrow |
 | W N | Redact, Note |
-| Delete, Ctrl+D, Ctrl+C / Ctrl+V | Delete, duplicate, copy/paste the object |
+| Delete, Ctrl+D, Ctrl+X / Ctrl+C / Ctrl+V | Delete, duplicate, cut/copy/paste the object |
 | Arrow keys (×10 with Shift) | Nudge the selected object |
+| Alt (while dragging) | Move or resize without alignment guides |
 
 ## Project structure
 
@@ -180,6 +183,7 @@ LaserPDF works offline. It has no account, no ads, no analytics and makes no net
 src/
   app.ts        UI: toolbar, tabs, menus, shortcuts
   viewer.ts     Page layout, on-demand rendering, zoom, form and link layers
+  pdfium.ts     Page rendering with PDFium (pdfium-worker.ts runs it off the main thread)
   interact.ts   Selecting, moving, resizing and rotating objects; drawing tools
   objects.ts    On-screen rendering of annotation objects
   export.ts     Saving with pdf-lib (writes objects into the PDF content)
@@ -211,4 +215,4 @@ If LaserPDF saves you some time, you can [buy me a coffee](https://buymeacoffee.
 ## License
 LaserPDF is licensed under the [GNU GPL v3.0](LICENSE) or (at your option) any later version.
 
-Open source components: pdf.js (Apache-2.0), pdf-lib and @pdf-lib/fontkit (MIT), Tauri (MIT/Apache-2.0), Lucide icons (ISC), Arimo, Tinos and Cousine fonts (SIL Open Font License 1.1, `public/fonts/LICENSE-Arimo-Tinos-Cousine.txt`), Carlito and Caladea fonts (SIL Open Font License 1.1, `public/fonts/LICENSE-Carlito-Caladea.txt`), DejaVu fonts (Bitstream Vera license, `public/fonts/LICENSE-DejaVu.txt`), Noto Sans JP/SC/KR fonts (SIL Open Font License 1.1, `public/fonts/LICENSE-Noto.txt`), HarfBuzz (MIT), fflate (MIT), Tesseract, tesseract.js and the Tesseract language models (Apache-2.0, `public/tesseract/LICENSE-Tesseract.txt`).
+Open source components: PDFium (BSD-3-Clause and Apache-2.0, `public/pdfium/LICENSE-PDFium.txt`) through @embedpdf/pdfium (MIT), pdf.js (Apache-2.0), pdf-lib and @pdf-lib/fontkit (MIT), Tauri (MIT/Apache-2.0), Lucide icons (ISC), Arimo, Tinos and Cousine fonts (SIL Open Font License 1.1, `public/fonts/LICENSE-Arimo-Tinos-Cousine.txt`), Carlito and Caladea fonts (SIL Open Font License 1.1, `public/fonts/LICENSE-Carlito-Caladea.txt`), DejaVu fonts (Bitstream Vera license, `public/fonts/LICENSE-DejaVu.txt`), Noto Sans JP/SC/KR fonts (SIL Open Font License 1.1, `public/fonts/LICENSE-Noto.txt`), HarfBuzz (MIT), fflate (MIT), Tesseract, tesseract.js and the Tesseract language models (Apache-2.0, `public/tesseract/LICENSE-Tesseract.txt`).

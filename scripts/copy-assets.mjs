@@ -7,6 +7,11 @@ const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 const pub = join(root, "public");
 const nm = join(root, "node_modules");
 
+// PDFium draws the pages; its WebAssembly file is bundled by Vite, its license goes with the app.
+mkdirSync(join(pub, "pdfium"), { recursive: true });
+cpSync(join(nm, "@embedpdf", "pdfium", "LICENSE.pdfium"), join(pub, "pdfium", "LICENSE-PDFium.txt"));
+cpSync(join(nm, "@embedpdf", "pdfium", "LICENSE"), join(pub, "pdfium", "LICENSE-embedpdf.txt"));
+
 for (const dir of ["cmaps", "standard_fonts", "wasm", "iccs"]) {
   const src = join(nm, "pdfjs-dist", dir);
   if (existsSync(src)) cpSync(src, join(pub, "pdfjs", dir), { recursive: true });

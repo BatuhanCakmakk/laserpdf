@@ -471,6 +471,80 @@ export async function renderOutline(doc: DocSession, container: HTMLElement, hos
     );
   };
 
+  // Drag a bookmark onto the top or bottom edge of another to move it there, or onto its middle
+  // to put it inside. Pointer events rather than HTML drag and drop, which the webview's file drop
+  // handling can swallow.
+  let dragged = false;
+  const startDrag = (n: OutlineItem, btn: HTMLElement, e: PointerEvent) => {
+    if (e.button !== 0) return;
+    const x0 = e.clientX;
+    const y0 = e.clientY;
+    let active = false;
+    let target: { id: string; zone: "before" | "after" | "inside"; el: HTMLElement } | null = null;
+    dragged = false;
+    const clearMark = () => container.querySelectorAll(".drop-before, .drop-after, .drop-inside").forEach((el) => el.classList.remove("drop-before", "drop-after", "drop-inside"));
+    const self = locate(items, n.id)!;
+    // A bookmark cannot go inside itself or anything under it.
+    const inside = new Set<string>();
+    const walk = (m: OutlineItem) => {
+      inside.add(m.id);
+      m.items.forEach(walk);
+    };
+    walk(self.list[self.i]);
+    const move = (ev: PointerEvent) => {
+      if (!active) {
+        if (Math.hypot(ev.clientX - x0, ev.clientY - y0) < 5) return;
+        active = true;
+        btn.setPointerCapture(ev.pointerId);
+        btn.classList.add("dragging");
+      }
+      clearMark();
+      target = null;
+      const box = container.getBoundingClientRect();
+      if (ev.clientY < box.top + 24) container.scrollTop -= 8;
+      else if (ev.clientY > box.bottom - 24) container.scrollTop += 8;
+      const over = (document.elementFromPoint(ev.clientX, ev.clientY) as HTMLElement | null)?.closest<HTMLElement>(".outline-item");
+      const id = over?.dataset.id;
+      if (!over || !id || inside.has(id)) return;
+      const r = over.getBoundingClientRect();
+      const f = (ev.clientY - r.top) / r.height;
+      const zone = f < 0.3 ? "before" : f > 0.7 ? "after" : "inside";
+      target = { id, zone, el: over };
+      over.classList.add(`drop-${zone}`);
+    };
+    const end = (drop: boolean) => {
+      removeEventListener("pointermove", move);
+      removeEventListener("pointerup", up);
+      removeEventListener("keydown", key, true);
+      btn.classList.remove("dragging");
+      clearMark();
+      if (!active) return;
+      dragged = true;
+      setTimeout(() => (dragged = false));
+      const tgt = target;
+      if (!drop || !tgt) return;
+      edit((l) => {
+        const from = locate(l, n.id)!;
+        const [node] = from.list.splice(from.i, 1);
+        const to = locate(l, tgt.id)!;
+        if (tgt.zone === "inside") {
+          to.list[to.i].items.push(node);
+          opened.add(tgt.id);
+        } else to.list.splice(to.i + (tgt.zone === "after" ? 1 : 0), 0, node);
+      });
+    };
+    const up = () => end(true);
+    const key = (ev: KeyboardEvent) => {
+      if (ev.key !== "Escape" || !active) return;
+      ev.preventDefault();
+      ev.stopPropagation();
+      end(false);
+    };
+    addEventListener("pointermove", move);
+    addEventListener("pointerup", up);
+    addEventListener("keydown", key, true);
+  };
+
   const build = (nodes: OutlineItem[]): HTMLElement => {
     const ul = h("ul", { class: "outline-list" });
     for (const n of nodes) {
@@ -484,9 +558,13 @@ export async function renderOutline(doc: DocSession, container: HTMLElement, hos
         if (li.classList.toggle("open")) opened.add(n.id);
         else opened.delete(n.id);
       });
+      btn.dataset.id = n.id;
       btn.addEventListener("click", () => {
+        // A drag that just ended also produces a click; it must not jump to the page.
+        if (dragged) return;
         if (index >= 0) host.goTo(index, n.top ?? null);
       });
+      btn.addEventListener("pointerdown", (e) => startDrag(n, btn, e));
       btn.addEventListener("dblclick", () => rename(n));
       btn.addEventListener("contextmenu", (e) => {
         e.preventDefault();

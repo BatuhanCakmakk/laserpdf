@@ -25,6 +25,12 @@ export type Tool =
   /** Select an area to copy as an image. */
   | "snapshot";
 
+/** Single keys that pick a tool (also listed in the shortcuts dialog). */
+export const TOOL_KEYS: Record<string, Tool> = {
+  v: "select", h: "hand", e: "edittext", t: "text", m: "highlight", u: "underline", k: "strike",
+  p: "draw", i: "highlighter", r: "rect", o: "ellipse", l: "line", a: "arrow", w: "whiteout", n: "note",
+};
+
 export interface Settings {
   color: string;
   strokeWidth: number;
@@ -89,14 +95,19 @@ export interface Prefs {
   tab: string;
   /** The hint to make LaserPDF the default PDF app was closed. */
   defaultAppHidden: boolean;
+  /** The first-run feature tour was shown (or skipped). */
+  tourDone: boolean;
 }
 
-const prefDefaults: Prefs = { zoom: "auto", layout: "single", resume: true, tab: "home", defaultAppHidden: false };
+const prefDefaults: Prefs = { zoom: "auto", layout: "single", resume: true, tab: "home", defaultAppHidden: false, tourDone: false };
 
 export const prefs: Prefs = (() => {
   try {
     const raw = localStorage.getItem("laserpdf.prefs");
-    if (raw) return { ...prefDefaults, ...JSON.parse(raw) };
+    // People who used the app before the tour existed do not get it after updating.
+    if (raw) return { ...prefDefaults, tourDone: true, ...JSON.parse(raw) };
+    const usedBefore = Object.keys(localStorage).some((k) => k.startsWith("laserpdf."));
+    return { ...prefDefaults, tourDone: usedBefore };
   } catch {
     /* storage unavailable */
   }
